@@ -1,0 +1,137 @@
+using System.Security.Cryptography;
+using CADSync.Core;
+
+namespace CADSync.Tests;
+
+/// <summary>
+/// An in-memory stand-in for Google Drive that behaves like the real API:
+/// millisecond timestamps, MD5 checksums, version history on every upload,
+/// and a trash for deleted files.
+/// </summary>
+public sealed class FakeDrive : IRemoteStore
+{
+    private sealed class Node
+    {
+        public required string Id;
+        public required byte[] Data;
+        public required DateTime Modified;
+        public List<(string RevId, byte[] Data)> Revisions = [];
+    }
+
+    private readonly Dictionary<string, Node> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, byte[]> _trash = [];
+    private readonly List<HistoryEntry> _history = [];
+    private int _nextId;
+
+    public string Identity => "fake-drive";
+    public string DisplayName => "Fake Google Drive";
+
+    /// <summary>Number of API "uploads", to check that unchanged files aren't re-sent.</summary>
+    public int Uploads { get; private set; }
+
+    private static DateTime Ms(DateTime t) => new(t.Ticks - t.Ticks % TimeSpan.TicksPerMillisecond, DateTimeKind.Utc);
+    private static string Md5(byte[] d) => Convert.ToHexStringLower(MD5.HashData(d));
+    private string NewId() => "id" + ++_nextId;
+
+    // --- test helpers ("a teammate did something on Drive") ---------------------
+
+    public void Put(string rel, byte[] data, DateTime modifiedUtc)
+    {
+        if (_files.TryGetValue(rel, out var n))
+        {
+            n.Revisions.Add(("r" + ++_nextId, n.Data));
+            n.Data = data;
+            n.Modified = Ms(modifiedUtc);
+        }
+        else _files[rel] = new Node { Id = NewId(), Data = data, Modified = Ms(modifiedUtc) };
+    }
+
+    public void Remove(string rel) => _files.Remove(rel);
+    public bool Has(string rel) => _files.ContainsKey(rel);
+    public byte[] Get(string rel) => _files[rel].Data;
+    public int RevisionCount(string rel) => _files.TryGetValue(rel, out var n) ? n.Revisions.Count : 0;
+    public int TrashCount => _trash.Count;
+
+    // --- IRemoteStore ---------------------------------------------------------
+
+    public Task<Dictionary<string, RemoteFile>> ScanAsync(ExcludeFilter filter, List<string> errors, CancellationToken ct)
+    {
+        var result = new Dictionary<string, RemoteFile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rel, n) in _files)
+        {
+            var parts = rel.Split('\\');
+            bool excluded = false;
+            for (int i = 0; i < parts.Length - 1 && !excluded; i++)
+                excluded = filter.IsFolderExcluded(parts[i], string.Join('\\', parts[..(i + 1)]));
+            if (excluded || filter.IsFileExcluded(parts[^1], rel)) continue;
+            result[rel] = new RemoteFile(rel, new FileStamp(n.Data.Length, n.Modified), Md5(n.Data));
+        }
+        return Task.FromResult(result);
+    }
+
+    public Task<bool> SameContentAsync(string rel, string localPath, CancellationToken ct) =>
+        Task.FromResult(_files.TryGetValue(rel, out var n) && Md5(File.ReadAllBytes(localPath)) == Md5(n.Data));
+
+    public Task<FileStamp?> StatAsync(string rel, CancellationToken ct) =>
+        Task.FromResult(_files.TryGetValue(rel, out var n) ? new FileStamp(n.Data.Length, n.Modified) : null);
+
+    public Task DownloadAsync(string rel, string destPath, CancellationToken ct)
+    {
+        File.WriteAllBytes(destPath, _files[rel].Data);
+        return Task.CompletedTask;
+    }
+
+    public Task<UploadResult> UploadAsync(string localPath, string rel, CancellationToken ct)
+    {
+        Uploads++;
+        byte[] data;
+        using (var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var ms = new MemoryStream()) { fs.CopyTo(ms); data = ms.ToArray(); }
+        var modified = File.GetLastWriteTimeUtc(localPath);
+        string? previous = null;
+        if (_files.TryGetValue(rel, out var n))
+        {
+            var revId = "r" + ++_nextId;
+            n.Revisions.Add((revId, n.Data));
+            previous = $"rev:{n.Id}:{revId}";
+        }
+        Put(rel, data, modified);
+        if (previous is not null) _files[rel].Revisions.RemoveAt(_files[rel].Revisions.Count - 1);  // Put added one too
+        var node = _files[rel];
+        return Task.FromResult(new UploadResult(new FileStamp(node.Data.Length, node.Modified), previous));
+    }
+
+    public Task<string?> DeleteAsync(string rel, CancellationToken ct)
+    {
+        var n = _files[rel];
+        _files.Remove(rel);
+        _trash[n.Id] = n.Data;
+        return Task.FromResult<string?>($"trash:{n.Id}");
+    }
+
+    public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
+    {
+        _history.Add(entry);
+        return Task.CompletedTask;
+    }
+
+    public Task<List<HistoryEntry>> LoadHistoryAsync(int max, CancellationToken ct) =>
+        Task.FromResult(_history.OrderByDescending(e => e.TimeUtc).Take(max).ToList());
+
+    public Task DownloadPreviousAsync(string previousRef, string destPath, CancellationToken ct)
+    {
+        var parts = previousRef.Split(':');
+        byte[]? data = parts switch
+        {
+            ["rev", var id, var rev] => _files.Values.FirstOrDefault(n => n.Id == id)?.Revisions.FirstOrDefault(r => r.RevId == rev).Data,
+            ["trash", var id] => _trash.GetValueOrDefault(id),
+            _ => null,
+        };
+        if (data is null) throw new FileNotFoundException("gone");
+        File.WriteAllBytes(destPath, data);
+        return Task.CompletedTask;
+    }
+
+    public void BeginRun() { }
+    public Task FinishRunAsync(int keepVersionsDays, CancellationToken ct) => Task.CompletedTask;
+}

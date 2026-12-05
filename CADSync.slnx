@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CADSync.Core/CADSync.Core.csproj" />
+  </Folder>
+  <Folder Name="/src/CADSync.App/">
+    <Project Path="src/CADSync.App/CADSync.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CADSync.Tests/CADSync.Tests.csproj" />
+  </Folder>
+</Solution>

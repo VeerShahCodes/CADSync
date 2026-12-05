@@ -1,0 +1,22 @@
+bin/
+obj/
+dist/
+*.user
+.vs/
+TestResults/
+
+# old Python version
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Google OAuth client (keep out of git)
+google-client.json
+
+# Download website (its own repo: cadsync-website)
+website/
+
+# Claude Code local settings
+.claude/settings.local.json

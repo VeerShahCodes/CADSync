@@ -1,0 +1,415 @@
+using System.Net;
+using System.Text;
+using Google;
+using Google.Apis.Download;
+using Google.Apis.Drive.v3;
+using Google.Apis.Upload;
+using DriveFile = Google.Apis.Drive.v3.Data.File;
+
+namespace CADSync.Core;
+
+/// <summary>
+/// The team copy is a folder on Google Drive, reached directly over the internet
+/// with the Google Drive API (no Google Drive app needed). Works with "My Drive"
+/// and with shared drives.
+///
+/// Old versions: when CADSync replaces a file, Google Drive keeps the previous
+/// content in the file's version history (about 30 days). Deleted files go to
+/// Drive's trash. History entries point at those, so they can be restored.
+/// </summary>
+public sealed class GoogleDriveRemote : IRemoteStore
+{
+    public const string FolderMime = "application/vnd.google-apps.folder";
+    private const string FileFields = "id,name,mimeType,parents,size,modifiedTime,md5Checksum,headRevisionId";
+    private const int ParentsPerQuery = 40;
+
+    private readonly DriveService _svc;
+    private readonly string? _driveId;     // null = My Drive
+    private string _rootId;                // "root" is resolved to the real id on first scan
+
+    private sealed record Item(string Id, FileStamp Stamp, string? Md5, string? HeadRevision);
+
+    // Filled by ScanAsync, kept up to date by uploads/deletes.
+    private readonly Dictionary<string, Item> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _folders = new(StringComparer.OrdinalIgnoreCase);  // rel folder -> id
+    private string? _metaId, _historyId;
+
+    public GoogleDriveRemote(DriveService service, string? sharedDriveId, string folderId, string displayName)
+    {
+        _svc = service;
+        _driveId = string.IsNullOrEmpty(sharedDriveId) ? null : sharedDriveId;
+        _rootId = folderId;
+        DisplayName = displayName;
+        Identity = $"gdrive:{_driveId ?? "my-drive"}:{folderId}";
+    }
+
+    public string Identity { get; }
+    public string DisplayName { get; }
+
+    /// <summary>"Reading Google Drive… 12 folders, 340 files" while scanning.</summary>
+    public IProgress<string>? ScanStatus { get; set; }
+
+    /// <summary>Bytes sent/received so far of the file being uploaded or downloaded.</summary>
+    public IProgress<long>? TransferProgress { get; set; }
+
+    private const int ChunkSize = 1024 * 1024;          // downloads report progress about every 1 MB
+    private const int UploadChunkSize = 4 * 1024 * 1024; // uploads every 4 MB (each chunk is a request)
+
+    public void BeginRun() { }
+    public Task FinishRunAsync(int keepVersionsDays, CancellationToken ct) => Task.CompletedTask;
+
+    // ------------------------------------------------------------------ listing
+
+    private static string Esc(string s) => s.Replace("\\", "\\\\").Replace("'", "\\'");
+
+    private FilesResource.ListRequest NewList(string query, string fileFields)
+    {
+        var r = _svc.Files.List();
+        r.Q = query;
+        r.Fields = $"nextPageToken, files({fileFields})";
+        r.PageSize = 1000;
+        r.SupportsAllDrives = true;
+        r.IncludeItemsFromAllDrives = true;
+        if (_driveId is not null) { r.Corpora = "drive"; r.DriveId = _driveId; }
+        else r.Corpora = "user";
+        return r;
+    }
+
+    private async Task<List<DriveFile>> ListAllAsync(string query, string fields, CancellationToken ct,
+        string? orderBy = null, int max = int.MaxValue)
+    {
+        var all = new List<DriveFile>();
+        string? page = null;
+        do
+        {
+            var r = NewList(query, fields);
+            r.PageToken = page;
+            if (orderBy is not null) r.OrderBy = orderBy;
+            var res = await r.ExecuteAsync(ct);
+            if (res.Files is not null) all.AddRange(res.Files);
+            page = res.NextPageToken;
+        } while (page is not null && all.Count < max);
+        return all.Count > max ? all.GetRange(0, max) : all;
+    }
+
+    private static bool ValidWindowsName(string name) =>
+        name.Length > 0 && name != "." && name != ".."
+        && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
+        && !name.EndsWith(' ') && !name.EndsWith('.');
+
+    public async Task<Dictionary<string, RemoteFile>> ScanAsync(ExcludeFilter filter, List<string> errors, CancellationToken ct)
+    {
+        // Files list their parent by real id, never by the "root" alias.
+        if (_rootId == "root") await ScanRootIdAsync(ct);
+
+        _files.Clear();
+        _folders.Clear();
+        _folders[""] = _rootId;
+        _metaId = _historyId = null;
+        var result = new Dictionary<string, RemoteFile>(StringComparer.OrdinalIgnoreCase);
+        var idToRel = new Dictionary<string, string> { [_rootId] = "" };
+        var pending = new List<string> { _rootId };
+
+        // Breadth-first, asking for the children of up to 40 folders per request.
+        while (pending.Count > 0)
+        {
+            ScanStatus?.Report($"Reading Google Drive… {_folders.Count} folders, {result.Count} files so far");
+            var batch = pending.Take(ParentsPerQuery).ToList();
+            pending.RemoveRange(0, batch.Count);
+            var q = "(" + string.Join(" or ", batch.Select(id => $"'{Esc(id)}' in parents")) + ") and trashed = false";
+            foreach (var f in await ListAllAsync(q, FileFields, ct))
+            {
+                var parent = f.Parents?.FirstOrDefault(idToRel.ContainsKey);
+                if (parent is null || f.Id is null) continue;
+                var parentRel = idToRel[parent];
+                var name = f.Name ?? "";
+                var rel = parentRel.Length == 0 ? name : parentRel + "\\" + name;
+
+                if (f.MimeType == FolderMime)
+                {
+                    if (parentRel.Length == 0 && name.Equals(ExcludeFilter.MetaFolder, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _metaId = f.Id;
+                        continue;
+                    }
+                    if (!ValidWindowsName(name))
+                    {
+                        errors.Add($"Skipped folder \"{rel}\" on Google Drive: its name has characters Windows doesn't allow.");
+                        continue;
+                    }
+                    if (filter.IsFolderExcluded(name, rel)) continue;
+                    if (_folders.ContainsKey(rel))
+                    {
+                        errors.Add($"There are two folders called \"{rel}\" on Google Drive. Only one is synced; please merge them.");
+                        continue;
+                    }
+                    _folders[rel] = f.Id;
+                    idToRel[f.Id] = rel;
+                    pending.Add(f.Id);
+                }
+                else if (f.MimeType?.StartsWith("application/vnd.google-apps.", StringComparison.Ordinal) == true)
+                {
+                    // Google Docs/Sheets/Slides and shortcuts aren't real files; they can't be copied to a PC.
+                }
+                else
+                {
+                    if (!ValidWindowsName(name))
+                    {
+                        errors.Add($"Skipped \"{rel}\" on Google Drive: its name has characters Windows doesn't allow.");
+                        continue;
+                    }
+                    if (filter.IsFileExcluded(name, rel)) continue;
+                    var stamp = new FileStamp(f.Size ?? 0, f.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.MinValue);
+                    if (_files.TryGetValue(rel, out var existing))
+                    {
+                        errors.Add($"There are two files called \"{rel}\" on Google Drive. Using the newer one; please delete the other.");
+                        if (existing.Stamp.ModifiedUtc >= stamp.ModifiedUtc) continue;
+                        result.Remove(rel);
+                    }
+                    _files[rel] = new Item(f.Id, stamp, f.Md5Checksum, f.HeadRevisionId);
+                    result[rel] = new RemoteFile(rel, stamp, f.Md5Checksum);
+                }
+            }
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------------ single files
+
+    public async Task<bool> SameContentAsync(string rel, string localPath, CancellationToken ct)
+    {
+        if (!_files.TryGetValue(rel, out var item) || item.Md5 is null) return false;
+        return string.Equals(await FileOps.Md5Async(localPath, ct), item.Md5, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public async Task<FileStamp?> StatAsync(string rel, CancellationToken ct)
+    {
+        if (_files.TryGetValue(rel, out var item))
+        {
+            try
+            {
+                var g = _svc.Files.Get(item.Id);
+                g.SupportsAllDrives = true;
+                g.Fields = "size,modifiedTime,trashed";
+                var f = await g.ExecuteAsync(ct);
+                return f.Trashed == true ? null : new FileStamp(f.Size ?? 0, f.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.MinValue);
+            }
+            catch (GoogleApiException e) when (e.HttpStatusCode == HttpStatusCode.NotFound)
+            {
+                return null;
+            }
+        }
+        // Not there when we scanned. Has someone created it since?
+        var dir = Path.GetDirectoryName(rel) ?? "";
+        if (!_folders.TryGetValue(dir, out var parentId)) return null;
+        var found = await ListAllAsync(
+            $"'{Esc(parentId)}' in parents and name = '{Esc(Path.GetFileName(rel))}' and mimeType != '{FolderMime}' and trashed = false",
+            "id,size,modifiedTime", ct);
+        var hit = found.FirstOrDefault();
+        return hit is null ? null : new FileStamp(hit.Size ?? 0, hit.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.MinValue);
+    }
+
+    public async Task DownloadAsync(string rel, string destPath, CancellationToken ct)
+    {
+        if (!_files.TryGetValue(rel, out var item)) throw new FileNotFoundException($"{rel} is not on Google Drive.");
+        var g = _svc.Files.Get(item.Id);
+        g.SupportsAllDrives = true;
+        g.MediaDownloader.ChunkSize = ChunkSize;
+        g.MediaDownloader.ProgressChanged += p => TransferProgress?.Report(p.BytesDownloaded);
+        await DownloadTo(destPath, s => g.DownloadAsync(s, ct));
+    }
+
+    private static async Task DownloadTo(string destPath, Func<Stream, Task<IDownloadProgress>> download)
+    {
+        IDownloadProgress p;
+        await using (var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            p = await download(fs);
+        if (p.Status != DownloadStatus.Completed)
+            throw p.Exception ?? new IOException("Download from Google Drive failed.");
+    }
+
+    public async Task<UploadResult> UploadAsync(string localPath, string rel, CancellationToken ct)
+    {
+        var modified = File.GetLastWriteTimeUtc(localPath);
+        var mime = MimeFor(rel);
+        DriveFile result;
+        string? previous = null;
+        await using (var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
+        {
+            if (_files.TryGetValue(rel, out var item))
+            {
+                // New content becomes a new version of the same Drive file; the old content
+                // stays in its version history.
+                previous = item.HeadRevision is null ? null : $"rev:{item.Id}:{item.HeadRevision}";
+                var req = _svc.Files.Update(new DriveFile { ModifiedTimeDateTimeOffset = new DateTimeOffset(modified) }, item.Id, fs, mime);
+                req.SupportsAllDrives = true;
+                req.ChunkSize = UploadChunkSize;
+                req.ProgressChanged += p => TransferProgress?.Report(p.BytesSent);
+                req.Fields = FileFields;
+                Check(await req.UploadAsync(ct));
+                result = req.ResponseBody;
+            }
+            else
+            {
+                var parent = await EnsureFolderAsync(Path.GetDirectoryName(rel) ?? "", ct);
+                var meta = new DriveFile
+                {
+                    Name = Path.GetFileName(rel), Parents = [parent],
+                    ModifiedTimeDateTimeOffset = new DateTimeOffset(modified),
+                };
+                var req = _svc.Files.Create(meta, fs, mime);
+                req.SupportsAllDrives = true;
+                req.ChunkSize = UploadChunkSize;
+                req.ProgressChanged += p => TransferProgress?.Report(p.BytesSent);
+                req.Fields = FileFields;
+                Check(await req.UploadAsync(ct));
+                result = req.ResponseBody;
+            }
+        }
+        var stamp = new FileStamp(result.Size ?? new FileInfo(localPath).Length,
+            result.ModifiedTimeDateTimeOffset?.UtcDateTime ?? modified);
+        _files[rel] = new Item(result.Id, stamp, result.Md5Checksum, result.HeadRevisionId);
+        return new UploadResult(stamp, previous);
+    }
+
+    private static void Check(IUploadProgress p)
+    {
+        if (p.Status != UploadStatus.Completed)
+            throw p.Exception ?? new IOException("Upload to Google Drive failed.");
+    }
+
+    public async Task<string?> DeleteAsync(string rel, CancellationToken ct)
+    {
+        if (!_files.TryGetValue(rel, out var item)) return null;
+        var req = _svc.Files.Update(new DriveFile { Trashed = true }, item.Id);
+        req.SupportsAllDrives = true;
+        req.Fields = "id";
+        await req.ExecuteAsync(ct);
+        _files.Remove(rel);
+        return $"trash:{item.Id}";
+    }
+
+    private async Task<string> EnsureFolderAsync(string relDir, CancellationToken ct)
+    {
+        if (_folders.TryGetValue(relDir, out var id)) return id;
+        var parent = await EnsureFolderAsync(Path.GetDirectoryName(relDir) ?? "", ct);
+        id = await FindOrCreateFolderAsync(parent, Path.GetFileName(relDir), ct);
+        _folders[relDir] = id;
+        return id;
+    }
+
+    private async Task<string> FindOrCreateFolderAsync(string parentId, string name, CancellationToken ct, bool create = true)
+    {
+        var existing = await ListAllAsync(
+            $"'{Esc(parentId)}' in parents and name = '{Esc(name)}' and mimeType = '{FolderMime}' and trashed = false", "id", ct);
+        if (existing.Count > 0) return existing[0].Id;
+        if (!create) return "";
+        return await GoogleAccounts.CreateFolderAsync(_svc, parentId, name, ct);
+    }
+
+    private static string MimeFor(string rel) => Path.GetExtension(rel).ToLowerInvariant() switch
+    {
+        ".pdf" => "application/pdf",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".txt" => "text/plain",
+        ".csv" => "text/csv",
+        ".json" => "application/json",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        _ => "application/octet-stream",
+    };
+
+    // ------------------------------------------------------------------ history
+
+    private async Task<string?> HistoryFolderAsync(bool create, CancellationToken ct)
+    {
+        if (_historyId is not null) return _historyId;
+        if (_rootId == "root") await ScanRootIdAsync(ct);
+        _metaId ??= NullIfEmpty(await FindOrCreateFolderAsync(_rootId, ExcludeFilter.MetaFolder, ct, create));
+        if (_metaId is null) return null;
+        _historyId = NullIfEmpty(await FindOrCreateFolderAsync(_metaId, "history", ct, create));
+        return _historyId;
+    }
+
+    private async Task ScanRootIdAsync(CancellationToken ct)
+    {
+        var g = _svc.Files.Get("root");
+        g.Fields = "id";
+        _rootId = (await g.ExecuteAsync(ct)).Id;
+    }
+
+    private static string? NullIfEmpty(string s) => s.Length == 0 ? null : s;
+
+    public async Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
+    {
+        var folder = await HistoryFolderAsync(create: true, ct);
+        using var ms = new MemoryStream(Encoding.UTF8.GetBytes(HistoryLog.Serialize(entry)));
+        var req = _svc.Files.Create(new DriveFile { Name = HistoryLog.FileName(entry), Parents = [folder!] }, ms, "application/json");
+        req.SupportsAllDrives = true;
+        req.Fields = "id";
+        Check(await req.UploadAsync(ct));
+    }
+
+    public async Task<List<HistoryEntry>> LoadHistoryAsync(int max, CancellationToken ct)
+    {
+        var folder = await HistoryFolderAsync(create: false, ct);
+        if (folder is null) return [];
+        var files = await ListAllAsync($"'{Esc(folder)}' in parents and trashed = false", "id,name", ct, "name desc", max);
+
+        // History files never change, so each one is downloaded once and cached on this PC.
+        var cacheDir = Path.Combine(AppSettings.ConfigDir, "cache", "history");
+        Directory.CreateDirectory(cacheDir);
+        var entries = new System.Collections.Concurrent.ConcurrentBag<HistoryEntry>();
+        await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
+            async (f, token) =>
+            {
+                var cached = Path.Combine(cacheDir, f.Id + ".json");
+                string? json = File.Exists(cached) ? await File.ReadAllTextAsync(cached, token) : null;
+                if (json is null)
+                {
+                    try
+                    {
+                        using var ms = new MemoryStream();
+                        var g = _svc.Files.Get(f.Id);
+                        g.SupportsAllDrives = true;
+                        var p = await g.DownloadAsync(ms, token);
+                        if (p.Status != DownloadStatus.Completed) return;
+                        json = Encoding.UTF8.GetString(ms.ToArray());
+                        await File.WriteAllTextAsync(cached, json, token);
+                    }
+                    catch (GoogleApiException) { return; }
+                }
+                if (HistoryLog.TryParse(json) is { } e) entries.Add(e);
+            });
+        return entries.OrderByDescending(e => e.TimeUtc).ToList();
+    }
+
+    public async Task DownloadPreviousAsync(string previousRef, string destPath, CancellationToken ct)
+    {
+        var parts = previousRef.Split(':');
+        try
+        {
+            if (parts is ["rev", var fileId, var revId])
+            {
+                var g = _svc.Revisions.Get(fileId, revId);
+                await DownloadTo(destPath, s => g.DownloadAsync(s, ct));
+            }
+            else if (parts is ["trash", var trashedId])
+            {
+                var g = _svc.Files.Get(trashedId);
+                g.SupportsAllDrives = true;
+                await DownloadTo(destPath, s => g.DownloadAsync(s, ct));
+            }
+            else
+            {
+                throw new FileNotFoundException("This old version was saved somewhere CADSync can't reach from here.");
+            }
+        }
+        catch (GoogleApiException e) when (e.HttpStatusCode == HttpStatusCode.NotFound)
+        {
+            throw new FileNotFoundException(
+                "That old version is no longer on Google Drive. Drive keeps old versions for about 30 days, and emptying the trash removes deleted files.");
+        }
+    }
+}

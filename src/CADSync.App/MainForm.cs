@@ -1,0 +1,897 @@
+using System.Diagnostics;
+using CADSync.Core;
+
+namespace CADSync.App;
+
+/// <summary>
+/// One window, FreeFileSync-style:
+///   [This PC folder]  [Google Drive folder]
+///   [Compare] [Sync]   summary
+///   grid: file | this PC | action | Google Drive | why
+/// </summary>
+internal sealed class MainForm : Form
+{
+    // Row colours (light, so the text stays readable).
+    private static readonly Color SendColor = Color.FromArgb(222, 245, 226);
+    private static readonly Color ReceiveColor = Color.FromArgb(222, 236, 252);
+    private static readonly Color DeleteColor = Color.FromArgb(252, 226, 226);
+    private static readonly Color ConflictColor = Color.FromArgb(255, 241, 196);
+    private static readonly Color Accent = Color.FromArgb(26, 115, 232);
+    private static readonly Color Go = Color.FromArgb(30, 142, 62);
+
+    private readonly AppSettings _settings = AppSettings.Load();
+    private readonly GoogleAccounts _accounts = new();
+    private IRemoteStore? _remote;   // kept from Compare to Sync (Google Drive remembers file ids)
+    private CompareResult? _result;
+    private CancellationTokenSource? _cts;
+    private bool _busy;
+
+    private readonly TextBox _localBox = new() { Dock = DockStyle.Fill, Margin = new Padding(3, 6, 3, 3) };
+    private readonly TextBox _driveBox = new() { Dock = DockStyle.Fill, Margin = new Padding(3, 6, 3, 3), ReadOnly = true };
+    private readonly Button _compareBtn = BigButton("🔍  Compare", Accent);
+    private readonly Button _syncBtn = BigButton("⇄  Sync", Go);
+    private readonly Label _summary = new() { AutoSize = true, Margin = new Padding(16, 14, 0, 0), Font = new Font("Segoe UI", 10.5f) };
+    private readonly CheckBox _showSame = new() { Text = "Show unchanged files", AutoSize = true, Dock = DockStyle.Right, Padding = new Padding(0, 2, 10, 0) };
+    private readonly DataGridView _grid = new();
+    private readonly ProgressPanel _progressPanel = new();
+    private readonly Dictionary<CompareRow, DataGridViewRow> _gridRows = [];
+    private readonly ContextMenuStrip _rowMenu = new();
+    private readonly ListView _history = new();
+    private readonly ListView _historyFiles = new();
+    private readonly ToolStripStatusLabel _status = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripProgressBar _progress = new() { Visible = false, Width = 260 };
+    private readonly Label _hint = new()
+    {
+        Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 12f),
+        ForeColor = Color.DimGray, Visible = false,
+    };
+
+    public MainForm()
+    {
+        Text = "CADSync";
+        Font = new Font("Segoe UI", 10f);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        var screen = Screen.PrimaryScreen?.WorkingArea.Size ?? new Size(1600, 900);
+        Size = new Size(Math.Min(1500, screen.Width * 9 / 10), Math.Min(860, screen.Height * 9 / 10));
+        MinimumSize = new Size(900, 500);
+        StartPosition = FormStartPosition.CenterScreen;
+        Icon = SystemIcons.Shield;
+
+        BuildLayout();
+        _localBox.Text = _settings.LocalFolder;
+        _driveBox.Text = _settings.RemoteDescription;
+        UpdateButtons();
+        Shown += (_, _) => OnFirstShown();
+    }
+
+    // ------------------------------------------------------------------ layout
+
+    /// <summary>Scale a size in pixels for the screen's display scaling (125%, 150%, ...).</summary>
+    private int S(int pixels) => LogicalToDeviceUnits(pixels);
+
+    private static Button BigButton(string text, Color color) => new()
+    {
+        Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowOnly, MinimumSize = new Size(150, 44),
+        Padding = new Padding(10, 0, 10, 0), FlatStyle = FlatStyle.Flat,
+        BackColor = color, ForeColor = Color.White, Font = new Font("Segoe UI Semibold", 11.5f),
+        Cursor = Cursors.Hand, Margin = new Padding(0, 4, 10, 4),
+        FlatAppearance = { BorderSize = 0 },
+    };
+
+    private void BuildLayout()
+    {
+        // Folder pickers
+        var folders = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, Padding = new Padding(12, 10, 12, 4) };
+        folders.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        folders.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        folders.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        folders.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var localBrowse = new Button { Text = "Browse…", AutoSize = true, MinimumSize = new Size(90, 32) };
+        var googleBtn = new Button { Text = "☁  Google Drive…", AutoSize = true, MinimumSize = new Size(90, 32), Margin = new Padding(3, 3, 0, 3) };
+        var folderBtn = new Button { Text = "Folder…", AutoSize = true, MinimumSize = new Size(70, 32) };
+        var driveBrowse = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        driveBrowse.Controls.AddRange([googleBtn, folderBtn]);
+        new ToolTip().SetToolTip(folderBtn, "Use a folder on this PC or the network instead (e.g. Google Drive for Desktop's G: drive)");
+        var openLocal = new LinkLabel { Text = "Open", AutoSize = true, Margin = new Padding(6, 9, 0, 0) };
+        var openDrive = new LinkLabel { Text = "Open", AutoSize = true, Margin = new Padding(6, 9, 0, 0) };
+        folders.Controls.Add(FolderLabel("💻  This PC (your working copy)"), 0, 0);
+        folders.Controls.Add(_localBox, 1, 0);
+        folders.Controls.Add(localBrowse, 2, 0);
+        folders.Controls.Add(openLocal, 3, 0);
+        folders.Controls.Add(FolderLabel("☁  Google Drive (team copy)"), 0, 1);
+        folders.Controls.Add(_driveBox, 1, 1);
+        folders.Controls.Add(driveBrowse, 2, 1);
+        folders.Controls.Add(openDrive, 3, 1);
+        localBrowse.Click += (_, _) => BrowseLocal();
+        googleBtn.Click += (_, _) => ConnectGoogle();
+        folderBtn.Click += (_, _) => BrowseDriveFolder();
+        openLocal.LinkClicked += (_, _) => OpenFolder(_localBox.Text);
+        openDrive.LinkClicked += (_, _) => OpenRemote();
+        _localBox.Leave += (_, _) => FoldersChanged();
+
+        // Action bar
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(12, 4, 0, 8), WrapContents = false };
+        var barRight = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, Padding = new Padding(0, 4, 12, 8), WrapContents = false };
+        var barRow = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        barRow.Controls.Add(bar);
+        barRow.Controls.Add(barRight);
+        var settingsBtn = new Button { Text = "⚙  Settings", AutoSize = true, MinimumSize = new Size(100, 36), Margin = new Padding(16, 8, 0, 0) };
+        var helpBtn = new Button { Text = "❓  Help", AutoSize = true, MinimumSize = new Size(90, 36), Margin = new Padding(8, 8, 0, 0) };
+        bar.Controls.AddRange([_compareBtn, _syncBtn, _summary]);
+        barRight.Controls.AddRange([settingsBtn, helpBtn]);
+        helpBtn.Click += (_, _) => ShowHelp();
+        KeyPreview = true;
+        KeyDown += (_, e) => { if (e.KeyCode == Keys.F1) { e.Handled = true; ShowHelp(); } };
+        _compareBtn.Click += async (_, _) => await CompareAsync();
+        _syncBtn.Click += async (_, _) => await SyncOrStopAsync();
+        _showSame.CheckedChanged += (_, _) => FillGrid();
+        settingsBtn.Click += (_, _) => OpenSettings();
+
+        // Files tab
+        SetUpGrid();
+        var filesPage = new TabPage("Files");
+        filesPage.Controls.Add(_grid);
+        filesPage.Controls.Add(_hint);
+        filesPage.Controls.Add(_progressPanel);
+        var footer = new Panel { Dock = DockStyle.Bottom, Height = Font.Height + 12 };
+        footer.Controls.Add(new Label
+        {
+            Dock = DockStyle.Fill, ForeColor = Color.DimGray, Padding = new Padding(6, 4, 0, 0), AutoEllipsis = true,
+            Text = "Click the Action of a file (or right-click several) to change what happens to it. Double-click opens the file's folder.",
+        });
+        footer.Controls.Add(_showSame);
+        filesPage.Controls.Add(footer);
+
+        // History tab
+        var historyPage = new TabPage("History (who sent what)");
+        historyPage.Controls.Add(BuildHistory());
+
+        var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(16, 6) };
+        tabs.TabPages.Add(filesPage);
+        tabs.TabPages.Add(historyPage);
+        tabs.SelectedIndexChanged += (_, _) => { if (tabs.SelectedTab == historyPage) LoadHistory(); };
+
+        var statusStrip = new StatusStrip { SizingGrip = true };
+        statusStrip.Items.Add(_status);
+        statusStrip.Items.Add(_progress);
+
+        Controls.Add(tabs);
+        Controls.Add(barRow);
+        Controls.Add(folders);
+        Controls.Add(statusStrip);
+    }
+
+    private static Label FolderLabel(string text) => new()
+    {
+        Text = text, AutoSize = true, Margin = new Padding(0, 9, 10, 0), Font = new Font("Segoe UI Semibold", 10f),
+    };
+
+    private void SetUpGrid()
+    {
+        _grid.Dock = DockStyle.Fill;
+        _grid.ReadOnly = true;
+        _grid.AllowUserToAddRows = _grid.AllowUserToDeleteRows = _grid.AllowUserToResizeRows = false;
+        _grid.RowHeadersVisible = false;
+        _grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        _grid.MultiSelect = true;
+        _grid.BackgroundColor = SystemColors.Window;
+        _grid.BorderStyle = BorderStyle.None;
+        _grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        _grid.GridColor = Color.FromArgb(235, 235, 235);
+        _grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
+        _grid.RowTemplate.Height = Font.Height + 12;
+        _grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+        _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(0, 6, 0, 6);
+        _grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
+        _grid.EnableHeadersVisualStyles = false;
+        _grid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI Semibold", 10f);
+        _grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(245, 246, 248);
+        _grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(204, 228, 255);
+        _grid.DefaultCellStyle.SelectionForeColor = Color.Black;
+
+        // Every column except File sizes itself to its content (works at any display scaling);
+        // File takes the rest of the width.
+        DataGridViewTextBoxColumn Col(string name, string header, int width, bool fill = false,
+            DataGridViewContentAlignment align = DataGridViewContentAlignment.MiddleLeft) => new()
+        {
+            Name = name, HeaderText = header, Width = width,
+            AutoSizeMode = fill ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.AllCells,
+            DefaultCellStyle = { Alignment = align }, SortMode = DataGridViewColumnSortMode.Automatic,
+        };
+        _grid.Columns.Add(Col("file", "File", 260, fill: true));
+        _grid.Columns.Add(Col("lsize", "PC size", 95, align: DataGridViewContentAlignment.MiddleRight));
+        _grid.Columns.Add(Col("ltime", "PC modified", 155));
+        var action = Col("action", "Action  ▾", 205);
+        action.DefaultCellStyle.Font = new Font("Segoe UI Semibold", 10f);
+        _grid.Columns.Add(action);
+        _grid.Columns.Add(Col("rsize", "Drive size", 95, align: DataGridViewContentAlignment.MiddleRight));
+        _grid.Columns.Add(Col("rtime", "Drive modified", 155));
+        _grid.Columns.Add(Col("why", "Why", 185));
+        _grid.Columns["file"]!.MinimumWidth = S(220);
+
+        _grid.CellClick += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && _grid.Columns[e.ColumnIndex].Name == "action" && !_busy)
+            {
+                if (!_grid.Rows[e.RowIndex].Selected)
+                {
+                    _grid.ClearSelection();
+                    _grid.Rows[e.RowIndex].Selected = true;
+                }
+                ShowRowMenu(Cursor.Position);
+            }
+        };
+        _grid.CellMouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right && e.RowIndex >= 0 && !_grid.Rows[e.RowIndex].Selected)
+            {
+                _grid.ClearSelection();
+                _grid.Rows[e.RowIndex].Selected = true;
+            }
+        };
+        _grid.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right && !_busy && _grid.SelectedRows.Count > 0) ShowRowMenu(Cursor.Position);
+        };
+        _grid.CellDoubleClick += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && _grid.Rows[e.RowIndex].Tag is CompareRow row) RevealFile(row);
+        };
+    }
+
+    private Control BuildHistory()
+    {
+        foreach (var lv in new[] { _history, _historyFiles })
+        {
+            lv.Dock = DockStyle.Fill;
+            lv.View = View.Details;
+            lv.FullRowSelect = true;
+            lv.HideSelection = false;
+            lv.BorderStyle = BorderStyle.None;
+        }
+        _history.MultiSelect = false;
+        _history.Columns.Add("When", S(150));
+        _history.Columns.Add("Who", S(130));
+        _history.Columns.Add("What they changed", S(520));
+        _history.Columns.Add("Files", S(60), HorizontalAlignment.Right);
+        _historyFiles.Columns.Add("Change", S(90));
+        _historyFiles.Columns.Add("File", S(520));
+        _historyFiles.Columns.Add("Size", S(90), HorizontalAlignment.Right);
+        _history.SelectedIndexChanged += (_, _) => ShowHistoryEntry();
+
+        var restore = new Button { Text = "↺  Restore the version before this sync", AutoSize = true, MinimumSize = new Size(0, 34) };
+        var reveal = new Button { Text = "Save old version as…", AutoSize = true, MinimumSize = new Size(0, 34) };
+        restore.Click += (_, _) => RestoreFromHistory();
+        reveal.Click += (_, _) => SaveOldVersion();
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(4) };
+        buttons.Controls.AddRange([restore, reveal]);
+
+        var right = new Panel { Dock = DockStyle.Fill };
+        right.Controls.Add(_historyFiles);
+        right.Controls.Add(buttons);
+        var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterDistance = 320 };
+        split.Panel1.Controls.Add(_history);
+        split.Panel2.Controls.Add(right);
+        return split;
+    }
+
+    // ------------------------------------------------------------------ startup & folders
+
+    private async void OnFirstShown()
+    {
+        if (string.IsNullOrWhiteSpace(_settings.UserName))
+        {
+            using var dlg = new TextPrompt("Welcome to CADSync",
+                "What's your name? It's shown in History so the team knows who synced what.",
+                Environment.UserName, okText: "Continue");
+            if (dlg.ShowDialog(this) == DialogResult.OK) _settings.UserName = dlg.Value;
+            else _settings.UserName = Environment.UserName;
+            SaveSettings();
+        }
+        if (FoldersReady(quiet: true)) await CompareAsync();
+        else
+        {
+            ShowHint("1.  Choose your folder on this PC.\n2.  Click \"Google Drive…\" to sign in and pick the team's folder.\n3.  Press Compare.\n\nNew to CADSync? Click ❓ Help (or press F1) for the manual.");
+        }
+    }
+
+    private void BrowseLocal()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Choose your working folder on this PC (your Inventor project folder)",
+            UseDescriptionForTitle = true, ShowNewFolderButton = true,
+            InitialDirectory = Directory.Exists(_localBox.Text) ? _localBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            _localBox.Text = dlg.SelectedPath;
+            FoldersChanged();
+        }
+    }
+
+    private void ConnectGoogle()
+    {
+        using var dlg = new GoogleDriveDialog(_settings, _accounts);
+        if (dlg.ShowDialog(this) == DialogResult.OK) RemoteChanged();
+    }
+
+    private void BrowseDriveFolder()
+    {
+        var start = !_settings.UsesGoogle && Directory.Exists(_settings.DriveFolder) ? _settings.DriveFolder : DriveDesktop.BestStartFolder();
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Choose the team's shared folder (on this PC, the network, or Google Drive for Desktop's drive)",
+            UseDescriptionForTitle = true, ShowNewFolderButton = true,
+            InitialDirectory = start ?? "",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        _settings.RemoteType = "folder";
+        _settings.DriveFolder = dlg.SelectedPath;
+        RemoteChanged();
+    }
+
+    private void RemoteChanged()
+    {
+        _driveBox.Text = _settings.RemoteDescription;
+        _remote = null;
+        SaveSettings();
+        _result = null;
+        FillGrid();
+        _history.Items.Clear();
+        _historyFiles.Items.Clear();
+        if (FoldersReady(quiet: true)) _ = CompareAsync();
+    }
+
+    private void FoldersChanged()
+    {
+        var l = _localBox.Text.Trim();
+        if (l == _settings.LocalFolder) return;
+        _settings.LocalFolder = l;
+        SaveSettings();
+        _result = null;
+        FillGrid();
+        if (FoldersReady(quiet: true)) _ = CompareAsync();
+    }
+
+    private bool FoldersReady(bool quiet)
+    {
+        string? problem = null;
+        var l = _settings.LocalFolder;
+        if (l.Length == 0 || !_settings.RemoteChosen)
+            problem = "Choose your folder on this PC, and click \"Google Drive…\" to pick the team's folder.";
+        else if (!Directory.Exists(l)) problem = $"Your folder doesn't exist:\n{l}";
+        else if (_settings.UsesGoogle)
+        {
+            if (!GoogleClient.IsConfigured) problem = new GoogleClientMissingException().Message;
+        }
+        else
+        {
+            var d = _settings.DriveFolder;
+            if (!Directory.Exists(d)) problem = $"The team folder isn't available:\n{d}";
+            else
+            {
+                var lf = Path.GetFullPath(l).TrimEnd('\\') + "\\";
+                var df = Path.GetFullPath(d).TrimEnd('\\') + "\\";
+                if (lf.StartsWith(df, StringComparison.OrdinalIgnoreCase) || df.StartsWith(lf, StringComparison.OrdinalIgnoreCase))
+                    problem = "The two folders must be separate (one can't be inside the other).";
+            }
+        }
+        if (problem is not null && !quiet) MessageBox.Show(this, problem, "CADSync", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return problem is null;
+    }
+
+    /// <summary>The team copy as set in Settings. Signing in to Google may open the browser.</summary>
+    private async Task<IRemoteStore> RemoteAsync(CancellationToken ct)
+    {
+        if (_remote is not null) return _remote;
+        if (_settings.UsesGoogle)
+        {
+            var svc = await Task.Run(() => _accounts.ServiceAsync(_settings.GoogleAccount, ct), ct);
+            _remote = new GoogleDriveRemote(svc, _settings.GoogleDriveId.Length > 0 ? _settings.GoogleDriveId : null,
+                _settings.GoogleFolderId, _settings.RemoteDescription);
+        }
+        else _remote = new FolderRemote(_settings.DriveFolder);
+        return _remote;
+    }
+
+    private static string Explain(Exception e) =>
+        e is GoogleClientMissingException or InvalidOperationException or InvalidDataException ? e.Message : SyncRunner.Explain(e);
+
+    private void SaveSettings()
+    {
+        try { _settings.Save(); }
+        catch (IOException e) { _status.Text = "Couldn't save settings: " + e.Message; }
+    }
+
+    private void OpenSettings()
+    {
+        using var dlg = new SettingsDialog(_settings);
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+        {
+            SaveSettings();
+            if (FoldersReady(quiet: true)) _ = CompareAsync();
+        }
+    }
+
+    // ------------------------------------------------------------------ compare
+
+    private async Task CompareAsync()
+    {
+        if (_busy) return;
+        _settings.LocalFolder = _localBox.Text.Trim();
+        SaveSettings();
+        if (!FoldersReady(quiet: false)) return;
+
+        _cts = new CancellationTokenSource();
+        _syncBtn.Text = "■  Stop";
+        SetBusy(true, _settings.UsesGoogle ? "Comparing… (reading your folder and Google Drive)" : "Comparing… (reading both folders)");
+        string local = _settings.LocalFolder;
+        var filter = _settings.Filter();
+        var token = _cts.Token;
+        _progressPanel.StartCompare(_settings.UsesGoogle ? "Connecting to Google Drive…" : "Reading both folders…");
+        var phase = new Progress<string>(_progressPanel.SetPhase);
+        try
+        {
+            var remote = await RemoteAsync(token);
+            if (remote is GoogleDriveRemote g) g.ScanStatus = phase;
+            _result = await Task.Run(() => Comparer.CompareAsync(local, remote, filter, SyncDatabase.Load(local, remote.Identity), token, phase));
+            _status.Text = $"Compared at {DateTime.Now:HH:mm:ss} in {ProgressPanel.Clock(_progressPanel.Elapsed)}: {_result.Rows.Count} files checked.";
+            if (_result.Errors.Count > 0)
+                _status.Text += $"  ⚠ {_result.Errors.Count} problem(s): {_result.Errors[0]}";
+        }
+        catch (OperationCanceledException)
+        {
+            _result = null;
+            _status.Text = "Compare stopped.";
+        }
+        catch (Exception e)
+        {
+            _result = null;
+            _remote = null;
+            MessageBox.Show(this, Explain(e), "Couldn't compare", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _status.Text = "Compare failed.";
+        }
+        finally
+        {
+            _progressPanel.Finish();
+            _cts.Dispose();
+            _cts = null;
+            _syncBtn.Text = "⇄  Sync";
+            SetBusy(false);
+        }
+        FillGrid();
+    }
+
+    private void FillGrid()
+    {
+        _grid.SuspendLayout();
+        _grid.Rows.Clear();
+        _gridRows.Clear();
+        if (_result is null)
+        {
+            _summary.Text = "";
+            _grid.ResumeLayout();
+            UpdateButtons();
+            return;
+        }
+        var rows = _result.Rows
+            .Where(r => _showSame.Checked || r.Change != ChangeKind.Same)
+            // Conflicts first, then by folder/name.
+            .OrderBy(r => r.IsConflict ? 0 : 1).ThenBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+        {
+            int i = _grid.Rows.Add(row.RelativePath,
+                row.Local is null ? "" : Fmt.Size(row.Local.Size), row.Local is null ? "—" : Fmt.Time(row.Local.ModifiedUtc),
+                "", row.Remote is null ? "" : Fmt.Size(row.Remote.Size), row.Remote is null ? "—" : Fmt.Time(row.Remote.ModifiedUtc),
+                Fmt.Describe(row.Change));
+            _grid.Rows[i].Tag = row;
+            _gridRows[row] = _grid.Rows[i];
+            StyleRow(_grid.Rows[i]);
+        }
+        _grid.ResumeLayout();
+        _grid.ClearSelection();
+
+        if (_grid.Rows.Count == 0)
+            ShowHint(_result.Rows.Count == 0 ? "Both sides are empty." : "✓  Everything is in sync. Nothing to do.");
+        else
+            _hint.Visible = false;
+        UpdateSummary();
+        UpdateButtons();
+    }
+
+    private void ShowHint(string text)
+    {
+        _hint.Text = text;
+        _hint.Visible = true;
+        _hint.BringToFront();
+    }
+
+    private static void StyleRow(DataGridViewRow gr)
+    {
+        var row = (CompareRow)gr.Tag!;
+        gr.Cells["action"].Value = row.IsConflict && row.Action == SyncAction.Skip
+            ? "⚠  Choose…"
+            : Fmt.Describe(row.Action);
+        var back = row.Action switch
+        {
+            _ when row.IsConflict && row.Action == SyncAction.Skip => ConflictColor,
+            SyncAction.Send => SendColor,
+            SyncAction.Receive => ReceiveColor,
+            SyncAction.DeleteHere or SyncAction.DeleteOnDrive => DeleteColor,
+            _ => SystemColors.Window,
+        };
+        gr.DefaultCellStyle.BackColor = back;
+        gr.DefaultCellStyle.ForeColor = row.Action is SyncAction.Skip or SyncAction.Nothing && !row.IsConflict
+            ? Color.Gray : Color.Black;
+        gr.Cells["action"].ToolTipText = row.IsConflict
+            ? $"Changed on both sides. Click to choose. Suggested: {Fmt.Describe(row.Suggested)}"
+            : "Click to change";
+    }
+
+    private void UpdateSummary()
+    {
+        if (_result is null) { _summary.Text = ""; return; }
+        int send = _result.Count(SyncAction.Send), get = _result.Count(SyncAction.Receive);
+        int del = _result.Count(SyncAction.DeleteHere) + _result.Count(SyncAction.DeleteOnDrive);
+        int conflicts = _result.Conflicts;
+        var parts = new List<string>();
+        if (send > 0) parts.Add($"→ {send} send");
+        if (get > 0) parts.Add($"← {get} get");
+        if (del > 0) parts.Add($"✕ {del} delete");
+        if (conflicts > 0) parts.Add($"⚠ {conflicts} to choose");
+        if (parts.Count == 0) { _summary.Text = "✓ In sync"; _summary.ForeColor = Go; return; }
+        var bytes = _result.BytesToCopy;
+        int total = _result.Pending.Count();
+        _summary.Text = (total > 0 ? $"{total} file{(total == 1 ? "" : "s")} to sync:   " : "")
+            + string.Join("   ", parts) + (bytes > 0 ? $"   ({Fmt.Size(bytes)})" : "");
+        _summary.ForeColor = conflicts > 0 ? Color.FromArgb(176, 96, 0) : Color.Black;
+    }
+
+    private void UpdateButtons()
+    {
+        _compareBtn.Enabled = !_busy;
+        bool canSync = _result is not null && _result.Pending.Any();
+        _syncBtn.Enabled = _busy ? _cts is not null : canSync;
+        _syncBtn.BackColor = _syncBtn.Enabled ? (_cts is not null ? Color.FromArgb(200, 60, 60) : Go) : Color.Silver;
+        _compareBtn.BackColor = _compareBtn.Enabled ? Accent : Color.Silver;
+        _localBox.Enabled = !_busy;
+    }
+
+    private void SetBusy(bool busy, string? message = null)
+    {
+        _busy = busy;
+        UseWaitCursor = busy && _cts is null;
+        _progress.Visible = busy;
+        _progress.Style = _cts is null ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous;
+        if (message is not null) _status.Text = message;
+        UpdateButtons();
+    }
+
+    // ------------------------------------------------------------------ choosing actions
+
+    private void ShowRowMenu(Point screen)
+    {
+        var selected = _grid.SelectedRows.Cast<DataGridViewRow>().Select(r => (CompareRow)r.Tag!).ToList();
+        if (selected.Count == 0) return;
+        _rowMenu.Items.Clear();
+        var header = selected.Count == 1 ? Path.GetFileName(selected[0].RelativePath) : $"{selected.Count} files";
+        _rowMenu.Items.Add(new ToolStripMenuItem(header) { Enabled = false });
+        _rowMenu.Items.Add(new ToolStripSeparator());
+
+        foreach (var action in new[] { SyncAction.Send, SyncAction.Receive, SyncAction.DeleteOnDrive, SyncAction.DeleteHere, SyncAction.Skip })
+        {
+            var applicable = selected.Where(r => r.PossibleActions.Contains(action)).ToList();
+            if (applicable.Count == 0) continue;
+            var label = Fmt.Describe(action) + (applicable.Count < selected.Count ? $"  ({applicable.Count} of {selected.Count})" : "");
+            _rowMenu.Items.Add(label, null, (_, _) => SetActions(applicable, _ => action));
+        }
+        _rowMenu.Items.Add(new ToolStripSeparator());
+        if (selected.Any(r => r.IsConflict))
+            _rowMenu.Items.Add("Keep the newer copy", null, (_, _) => SetActions(selected.Where(r => r.IsConflict), r => r.NewerSide()));
+        _rowMenu.Items.Add("↺  Back to CADSync's choice", null, (_, _) => SetActions(selected, r => r.IsConflict ? SyncAction.Skip : r.Suggested));
+        _rowMenu.Items.Add(new ToolStripSeparator());
+        if (selected.Count == 1)
+        {
+            _rowMenu.Items.Add("Show in Explorer (this PC)", null, (_, _) => RevealFile(selected[0]));
+            _rowMenu.Items.Add(_settings.UsesGoogle ? "Open the Google Drive folder in the browser" : "Show in Explorer (team folder)",
+                null, (_, _) => RevealFile(selected[0], drive: true));
+        }
+        _rowMenu.Show(screen);
+    }
+
+    private void SetActions(IEnumerable<CompareRow> rows, Func<CompareRow, SyncAction> pick)
+    {
+        foreach (var r in rows) r.Action = pick(r);
+        foreach (DataGridViewRow gr in _grid.Rows) StyleRow(gr);
+        UpdateSummary();
+        UpdateButtons();
+    }
+
+    // ------------------------------------------------------------------ sync
+
+    private async Task SyncOrStopAsync()
+    {
+        if (_cts is not null) { _cts.Cancel(); _status.Text = "Stopping…"; return; }
+        if (_result is null || _busy) return;
+        var pending = _result.Pending.ToList();
+        if (pending.Count == 0) return;
+
+        // Confirmations
+        int conflicts = _result.Conflicts;
+        if (conflicts > 0 && MessageBox.Show(this,
+                $"{conflicts} file(s) were changed on BOTH this PC and the team copy and will be skipped.\n\n" +
+                "To include them, click their Action and choose which copy to keep.\n\nSync the rest now?",
+                "Conflicts", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+
+        int deletes = pending.Count(r => r.Action is SyncAction.DeleteHere or SyncAction.DeleteOnDrive);
+        if (deletes >= 10 && deletes * 2 >= _result.Rows.Count && MessageBox.Show(this,
+                $"This will delete {deletes} files. That's a lot. Did you pick the right folders?\n\n" +
+                (_settings.UsesGoogle ? "(Files deleted on Google Drive go to its Bin for 30 days.)" : "(Deleted files are kept in .cadsync\\versions for a while.)") + "\n\nContinue?",
+                "Many deletions", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+
+        string? message = null;
+        bool sendsToDrive = pending.Any(r => r.Action is SyncAction.Send or SyncAction.DeleteOnDrive);
+        if (sendsToDrive && _settings.AskForMessage)
+        {
+            using var dlg = new TextPrompt("Sync",
+                "What did you change? (optional: teammates see this in History)", multiline: true,
+                okText: "Sync now", allowEmpty: true, placeholder: "e.g. Widened intake bracket for the new roller");
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            message = dlg.Value;
+        }
+
+        _cts = new CancellationTokenSource();
+        _syncBtn.Text = "■  Stop";
+        SetBusy(true, "Syncing…");
+        _progress.Maximum = 1000;
+        _progressPanel.StartSync(pending.Count, pending.Sum(r => r.BytesToCopy));
+        int marked = 0, markedFailed = 0;
+        var progress = new Progress<SyncProgress>(p =>
+        {
+            // Tick off finished files in the list, newest failures last.
+            int newFailed = p.Failed - markedFailed;
+            for (int k = marked; k < p.Done && k < pending.Count; k++)
+                MarkRow(pending[k], k >= p.Done - newFailed ? "✕  Failed" : "✓  Done", k >= p.Done - newFailed);
+            marked = Math.Max(marked, p.Done);
+            markedFailed = p.Failed;
+
+            string label = "";
+            if (p.Done < pending.Count && p.CurrentFile.Length > 0)
+            {
+                var row = pending[p.Done];
+                label = $"{Verb(row.Action)}  {row.RelativePath}";
+                MarkRow(row, "⏳  " + Verb(row.Action) + "…", failed: false, current: true);
+            }
+            _progressPanel.CurrentFileBytes = 0;
+            _progressPanel.ShowProgress(p, label);
+            _progress.Value = p.Total == 0 ? 1000 : Math.Min(1000, 1000 * p.Done / p.Total);
+            _status.Text = p.Done < p.Total ? $"Syncing… {p.Total - p.Done} file(s) left" : "Finishing…";
+        });
+        var bytesNow = new Progress<long>(b => _progressPanel.CurrentFileBytes = b);
+
+        var rows = _result.Rows;
+        var token = _cts.Token;
+        SyncReport? report = null;
+        try
+        {
+            var remote = await RemoteAsync(token);
+            if (remote is GoogleDriveRemote g) g.TransferProgress = bytesNow;
+            var runner = new SyncRunner(_settings.LocalFolder, remote,
+                SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName)
+            { KeepVersionsDays = _settings.KeepVersionsDays };
+            report = await Task.Run(() => runner.RunAsync(rows, message, progress, token));
+        }
+        catch (OperationCanceledException) { _status.Text = "Sync stopped."; }
+        catch (Exception e)
+        {
+            MessageBox.Show(this, Explain(e), "Sync failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _progressPanel.Finish();
+            _cts.Dispose();
+            _cts = null;
+            _syncBtn.Text = "⇄  Sync";
+            SetBusy(false);
+        }
+
+        var took = ProgressPanel.Clock(_progressPanel.Elapsed);
+        if (report is not null) ShowReport(report, took);
+        await CompareAsync();
+        if (report is not null)
+            _status.Text = $"✓ Synced {report.Done.Count} file(s) in {took} at {DateTime.Now:HH:mm}"
+                + (report.Failed.Count > 0 ? $"   ·   ⚠ {report.Failed.Count} failed" : "")
+                + (report.Cancelled ? "   ·   stopped early" : "") + ".";
+    }
+
+    private static string Verb(SyncAction a) => a switch
+    {
+        SyncAction.Send => "→ Sending",
+        SyncAction.Receive => "← Getting",
+        SyncAction.DeleteOnDrive => "✕ Deleting on Drive",
+        SyncAction.DeleteHere => "✕ Deleting on this PC",
+        _ => "",
+    };
+
+    /// <summary>Show a file's progress in the list: ⏳ while working, ✓ when done.</summary>
+    private void MarkRow(CompareRow row, string text, bool failed, bool current = false)
+    {
+        if (!_gridRows.TryGetValue(row, out var gr)) return;
+        gr.Cells["action"].Value = text;
+        if (current)
+        {
+            gr.DefaultCellStyle.BackColor = Color.FromArgb(255, 249, 219);
+            try { _grid.FirstDisplayedScrollingRowIndex = Math.Max(0, gr.Index - 3); } catch (InvalidOperationException) { }
+        }
+        else
+        {
+            gr.DefaultCellStyle.BackColor = failed ? DeleteColor : Color.FromArgb(240, 240, 240);
+            gr.DefaultCellStyle.ForeColor = failed ? Color.DarkRed : Color.Gray;
+        }
+    }
+
+    private void ShowHelp()
+    {
+        var open = Application.OpenForms.OfType<HelpForm>().FirstOrDefault();
+        if (open is not null) { open.Activate(); return; }
+        new HelpForm().Show(this);
+    }
+
+    private void ShowReport(SyncReport report, string took)
+    {
+        var done = $"Synced {report.Done.Count} file(s) in {took}" + (report.Cancelled ? " (stopped early)" : "") + ".";
+        if (report.Failed.Count == 0) return;
+        var lines = report.Failed.Take(15).Select(f => $"• {f.Row.RelativePath}\n    {f.Error}");
+        MessageBox.Show(this,
+            $"{done}\n\n{report.Failed.Count} file(s) could not be synced:\n\n{string.Join("\n", lines)}" +
+            (report.Failed.Count > 15 ? $"\n…and {report.Failed.Count - 15} more" : ""),
+            "Some files were not synced", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    // ------------------------------------------------------------------ history
+
+    private List<HistoryEntry> _entries = [];
+
+    private async void LoadHistory()
+    {
+        _history.Items.Clear();
+        _historyFiles.Items.Clear();
+        if (!_settings.RemoteChosen || _busy) return;
+        _history.Items.Add(new ListViewItem(["", "", "Loading…", ""]) { ForeColor = Color.Gray });
+        try
+        {
+            var remote = await RemoteAsync(CancellationToken.None);
+            _entries = await Task.Run(() => remote.LoadHistoryAsync(300, CancellationToken.None));
+        }
+        catch (Exception e)
+        {
+            _history.Items.Clear();
+            _history.Items.Add(new ListViewItem(["", "", "Couldn't load history: " + Explain(e), ""]) { ForeColor = Color.Firebrick });
+            return;
+        }
+        _history.Items.Clear();
+        foreach (var e in _entries)
+        {
+            var item = new ListViewItem([
+                Fmt.Time(e.TimeUtc), e.User,
+                e.Message.Length > 0 ? e.Message.ReplaceLineEndings(" ") : "(no message)",
+                e.Files.Count.ToString(),
+            ]) { Tag = e };
+            if (e.Message.Length == 0) item.ForeColor = Color.Gray;
+            _history.Items.Add(item);
+        }
+        if (_entries.Count == 0)
+            _history.Items.Add(new ListViewItem(["", "", "Nobody has sent anything with CADSync yet.", ""]) { ForeColor = Color.Gray });
+    }
+
+    private void ShowHistoryEntry()
+    {
+        _historyFiles.Items.Clear();
+        if (_history.SelectedItems.Count == 0 || _history.SelectedItems[0].Tag is not HistoryEntry e) return;
+        foreach (var f in e.Files)
+            _historyFiles.Items.Add(new ListViewItem([f.Change, f.Path, f.Change == "deleted" ? "" : Fmt.Size(f.Size)]) { Tag = f });
+    }
+
+    private (HistoryEntry, HistoryFile)? SelectedHistoryFile()
+    {
+        if (_history.SelectedItems.Count == 0 || _history.SelectedItems[0].Tag is not HistoryEntry e) return null;
+        if (_historyFiles.SelectedItems.Count == 0 || _historyFiles.SelectedItems[0].Tag is not HistoryFile f)
+        {
+            MessageBox.Show(this, "Select a file in the list first.", "History");
+            return null;
+        }
+        return (e, f);
+    }
+
+    private async void RestoreFromHistory()
+    {
+        if (SelectedHistoryFile() is not var (entry, file)) return;
+        if (file.PreviousRef is null)
+        {
+            MessageBox.Show(this, "This file was new in that sync, so there's no older version.", "History");
+            return;
+        }
+        if (MessageBox.Show(this,
+                $"Put the version of\n{file.Path}\nfrom before {entry.User}'s sync ({Fmt.Time(entry.TimeUtc)}) into your folder?\n\n" +
+                "Your current copy is kept in .cadsync\\versions. Press Sync afterwards to send it to the team.",
+                "Restore", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        try
+        {
+            var remote = await RemoteAsync(CancellationToken.None);
+            UseWaitCursor = true;
+            await Task.Run(() => HistoryLog.RestorePreviousAsync(_settings.LocalFolder, remote, file, CancellationToken.None));
+            _status.Text = $"Restored {file.Path}. Press Sync to send it to the team.";
+            ((TabControl)_grid.Parent!.Parent!).SelectedIndex = 0;
+            UseWaitCursor = false;
+            await CompareAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, Explain(ex), "Couldn't restore", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally { UseWaitCursor = false; }
+    }
+
+    private async void SaveOldVersion()
+    {
+        if (SelectedHistoryFile() is not var (entry, file)) return;
+        if (file.PreviousRef is null)
+        {
+            MessageBox.Show(this, "No older version is kept for this file (it was new in that sync).", "History");
+            return;
+        }
+        var name = Path.GetFileNameWithoutExtension(file.Path);
+        var ext = Path.GetExtension(file.Path);
+        using var dlg = new SaveFileDialog
+        {
+            Title = "Save the old version as…",
+            FileName = $"{name} (before {entry.User} {entry.TimeUtc.ToLocalTime():yyyy-MM-dd HHmm}){ext}",
+            Filter = ext.Length > 0 ? $"{ext} file|*{ext}|All files|*.*" : "All files|*.*",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var remote = await RemoteAsync(CancellationToken.None);
+            UseWaitCursor = true;
+            await Task.Run(() => remote.DownloadPreviousAsync(file.PreviousRef, dlg.FileName, CancellationToken.None));
+            Process.Start("explorer.exe", $"/select,\"{dlg.FileName}\"");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, Explain(ex), "Couldn't get the old version", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally { UseWaitCursor = false; }
+    }
+
+    // ------------------------------------------------------------------ explorer helpers
+
+    private void RevealFile(CompareRow row, bool drive = false)
+    {
+        if (drive || row.Local is null)
+        {
+            if (_settings.UsesGoogle) { OpenRemote(); return; }
+            var d = Path.Combine(_settings.DriveFolder, row.RelativePath);
+            if (File.Exists(d)) Process.Start("explorer.exe", $"/select,\"{d}\"");
+            else OpenFolder(Path.GetDirectoryName(d)!);
+            return;
+        }
+        var p = Path.Combine(_settings.LocalFolder, row.RelativePath);
+        if (File.Exists(p)) Process.Start("explorer.exe", $"/select,\"{p}\"");
+        else OpenFolder(Path.GetDirectoryName(p)!);
+    }
+
+    /// <summary>Open the team copy: the Drive folder in the browser, or the folder in Explorer.</summary>
+    private void OpenRemote()
+    {
+        if (!_settings.UsesGoogle) { OpenFolder(_settings.DriveFolder); return; }
+        if (_settings.GoogleFolderId.Length == 0) return;
+        var id = _settings.GoogleFolderId == "root" ? "my-drive" : _settings.GoogleFolderId;
+        GoogleDriveDialog.OpenUrl(id == "my-drive" ? "https://drive.google.com/drive/my-drive" : $"https://drive.google.com/drive/folders/{id}");
+    }
+
+    private static void OpenFolder(string path)
+    {
+        if (Directory.Exists(path)) Process.Start("explorer.exe", $"\"{path}\"");
+    }
+}
