@@ -4,6 +4,14 @@
 CADSync signs in to Google Drive directly (like FreeFileSync's "Access Online Storage"),
 so **Google Drive for Desktop is not needed.** My Drive and shared drives both work.
 
+Built by FRC Team 589.
+
+## Download
+
+**[Download CADSync.exe](https://github.com/VeerShahCodes/CADSync/releases/latest/download/CADSync.exe)**
+(latest release), or use the team download page with the setup guide:
+**https://cadsync-website.vercel.app**
+
 ![CADSync main window](docs/screenshot.png)
 
 **New to CADSync?** Click **❓ Help** (or press **F1**) in the app for the full
