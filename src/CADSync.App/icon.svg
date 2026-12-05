@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- CADSync icon. Team 589 Falkon Robotics colours: navy #1A4586, light blue #6D9EEB. -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#1A4586"/>
+  <!-- sync arrows: two arcs around the centre, each ending in an arrow head -->
+  <g fill="none" stroke="#6D9EEB" stroke-width="22" stroke-linecap="round">
+    <path d="M 58 118 A 72 72 0 0 1 182 76"/>
+    <path d="M 198 138 A 72 72 0 0 1 74 180"/>
+  </g>
+  <g fill="#6D9EEB">
+    <path d="M 206 52 L 204 104 L 156 88 Z"/>
+    <path d="M 50 204 L 52 152 L 100 168 Z"/>
+  </g>
+  <!-- CAD part: isometric cube -->
+  <g stroke="#1A4586" stroke-width="5" stroke-linejoin="round">
+    <path d="M128 92 L162 111 L128 130 L94 111 Z" fill="#FFFFFF"/>
+    <path d="M94 111 L128 130 L128 168 L94 149 Z" fill="#D9D9D9"/>
+    <path d="M162 111 L128 130 L128 168 L162 149 Z" fill="#B7C9E8"/>
+  </g>
+</svg>

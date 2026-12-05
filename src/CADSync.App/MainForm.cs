@@ -55,7 +55,8 @@ internal sealed class MainForm : Form
         Size = new Size(Math.Min(1500, screen.Width * 9 / 10), Math.Min(860, screen.Height * 9 / 10));
         MinimumSize = new Size(900, 500);
         StartPosition = FormStartPosition.CenterScreen;
-        Icon = SystemIcons.Shield;
+        using (var ico = typeof(MainForm).Assembly.GetManifestResourceStream("CADSync.ico"))
+            Icon = ico is null ? SystemIcons.Application : new Icon(ico);
 
         BuildLayout();
         _localBox.Text = _settings.LocalFolder;
