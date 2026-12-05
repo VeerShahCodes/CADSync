@@ -1,5 +1,5 @@
 // Draws the CADSync icon (same design as src/CADSync.App/icon.svg) and writes
-// src/CADSync.App/CADSync.ico plus website/img/icon-256.png.
+// src/CADSync.App/CADSync.ico plus website/img/cadsync-icon-256.png.
 // Run from the repo root:  dotnet run tools/make-icon.cs
 // Colours: FRC Team 589 Falkon Robotics navy #1A4586 and light blue #6D9EEB.
 #:property TargetFramework=net10.0-windows
@@ -96,5 +96,5 @@ using (var w = new BinaryWriter(fs))
     foreach (var img in images) w.Write(img);
 }
 if (Directory.Exists("website/img"))
-    File.WriteAllBytes("website/img/icon-256.png", images[^1]);
+    File.WriteAllBytes("website/img/cadsync-icon-256.png", images[^1]);
 Console.WriteLine("Wrote src/CADSync.App/CADSync.ico");
