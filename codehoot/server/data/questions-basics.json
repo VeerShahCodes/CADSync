@@ -1,0 +1,125 @@
+[
+  {
+    "id": "basics-01",
+    "text": "What does len([1, 2, 3]) return in Python?",
+    "choices": ["2", "3", "6", "None"],
+    "answer": 1,
+    "timeLimit": 15,
+    "explanation": "len() counts the items in a list. This list has three items, so the result is 3."
+  },
+  {
+    "id": "basics-02",
+    "text": "Which keyword declares a function in JavaScript?",
+    "choices": ["def", "func", "fn", "function"],
+    "answer": 3,
+    "timeLimit": 15,
+    "explanation": "JavaScript uses the function keyword. Python uses def instead."
+  },
+  {
+    "id": "basics-03",
+    "text": "What does print(type(3.0)) show in Python?",
+    "choices": ["<class 'float'>", "<class 'int'>", "<class 'str'>", "<class 'double'>"],
+    "answer": 0,
+    "timeLimit": 15,
+    "explanation": "A number with a decimal point is a float in Python. int is used for whole numbers."
+  },
+  {
+    "id": "basics-04",
+    "text": "Which Git command copies an existing repository from a remote to your computer?",
+    "choices": ["git push", "git clone", "git commit", "git branch"],
+    "answer": 1,
+    "timeLimit": 15,
+    "explanation": "git clone downloads a full copy of a repository, including its history. git push uploads your commits instead."
+  },
+  {
+    "id": "basics-05",
+    "text": "What is the binary number 101 in decimal?",
+    "choices": ["3", "4", "6", "5"],
+    "answer": 3,
+    "timeLimit": 30,
+    "explanation": "Each binary digit is a power of two: 1x4 + 0x2 + 1x1 = 5."
+  },
+  {
+    "id": "basics-06",
+    "text": "What does this Python code print?",
+    "code": "for i in range(3):\n    print(i)",
+    "choices": ["0, 1 and 2 (one per line)", "1, 2 and 3 (one per line)", "0, 1, 2 and 3 (one per line)", "3 (once)"],
+    "answer": 0,
+    "timeLimit": 20,
+    "explanation": "range(3) produces 0, 1 and 2. It stops before 3, so the loop prints three lines."
+  },
+  {
+    "id": "basics-07",
+    "text": "What does this Python code print?",
+    "code": "x = 7\nif x > 10:\n    print('big')\nelif x > 5:\n    print('medium')\nelse:\n    print('small')",
+    "choices": ["big", "small", "medium", "nothing"],
+    "answer": 2,
+    "timeLimit": 20,
+    "explanation": "x is 7, so x > 10 is false. The elif test x > 5 is true, so 'medium' prints."
+  },
+  {
+    "id": "basics-08",
+    "text": "What does typeof 'hello' return in JavaScript?",
+    "choices": ["text", "string", "char", "word"],
+    "answer": 1,
+    "timeLimit": 15,
+    "explanation": "typeof reports the data type of a value. Text values have the type string."
+  },
+  {
+    "id": "basics-09",
+    "text": "Which variable name is NOT valid in Python?",
+    "choices": ["my_score", "_total", "score2", "2score"],
+    "answer": 3,
+    "timeLimit": 15,
+    "explanation": "A variable name cannot start with a digit. Digits are fine after the first character."
+  },
+  {
+    "id": "basics-10",
+    "text": "What does a Python function give back if it has no return statement?",
+    "choices": ["None", "0", "An empty string", "False"],
+    "answer": 0,
+    "timeLimit": 20,
+    "explanation": "Python returns None by default when a function ends without a return value."
+  },
+  {
+    "id": "basics-11",
+    "text": "Which command prints the folder you are currently in?",
+    "choices": ["ls", "pwd", "touch", "mkdir"],
+    "answer": 1,
+    "timeLimit": 15,
+    "explanation": "pwd stands for print working directory. ls lists files, and mkdir creates a folder."
+  },
+  {
+    "id": "basics-12",
+    "text": "What does this JavaScript print?",
+    "code": "let a = 5;\nlet b = '5';\nconsole.log(a == b);",
+    "choices": ["false", "error", "undefined", "true"],
+    "answer": 3,
+    "timeLimit": 30,
+    "explanation": "== converts types before comparing, so the text '5' matches the number 5. === would print false."
+  },
+  {
+    "id": "basics-13",
+    "text": "Which CSS property sets the text colour of an element?",
+    "choices": ["color", "font-color", "text-color", "background"],
+    "answer": 0,
+    "timeLimit": 15,
+    "explanation": "The color property sets text colour. background-color sets the colour behind the element."
+  },
+  {
+    "id": "basics-14",
+    "text": "Which HTML tag makes the largest heading on a page?",
+    "choices": ["<h6>", "<heading>", "<h1>", "<head>"],
+    "answer": 2,
+    "timeLimit": 15,
+    "explanation": "<h1> is the top-level heading. <h6> is the smallest heading."
+  },
+  {
+    "id": "basics-15",
+    "text": "Which Git command stages changes ready for the next commit?",
+    "choices": ["git save", "git add", "git push", "git store"],
+    "answer": 1,
+    "timeLimit": 15,
+    "explanation": "git add moves changes into the staging area. git commit then records them in history."
+  }
+]

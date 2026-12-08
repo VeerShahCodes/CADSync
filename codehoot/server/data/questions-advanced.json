@@ -1,0 +1,126 @@
+[
+  {
+    "id": "advanced-01",
+    "text": "What is the time complexity of binary search on a sorted array of n elements?",
+    "choices": ["O(n)", "O(n log n)", "O(log n)", "O(1)"],
+    "answer": 2,
+    "timeLimit": 20,
+    "explanation": "Each comparison halves the remaining search range, so about log2(n) steps are needed in the worst case."
+  },
+  {
+    "id": "advanced-02",
+    "text": "Which data structure is used for breadth-first search, always removing the oldest item first?",
+    "choices": ["Queue", "Stack", "Heap", "Hash map"],
+    "answer": 0,
+    "timeLimit": 20,
+    "explanation": "A queue is first-in, first-out (FIFO), so BFS processes nodes in the order they were discovered. A stack would give depth-first behaviour."
+  },
+  {
+    "id": "advanced-03",
+    "text": "What is the average time complexity of looking up a key in a hash map?",
+    "choices": ["O(n)", "O(log n)", "O(n^2)", "O(1)"],
+    "answer": 3,
+    "timeLimit": 20,
+    "explanation": "The hash function maps a key straight to a bucket, so lookup is constant time on average. Heavy collisions can degrade the worst case to O(n)."
+  },
+  {
+    "id": "advanced-04",
+    "text": "In a binary search tree, which traversal visits the nodes in ascending sorted order?",
+    "choices": ["Pre-order", "In-order", "Post-order", "Level-order"],
+    "answer": 1,
+    "timeLimit": 30,
+    "explanation": "In-order traversal visits left subtree, node, then right subtree. In a BST this yields keys in ascending order."
+  },
+  {
+    "id": "advanced-05",
+    "text": "Which sorting algorithm is stable and guarantees O(n log n) worst-case time?",
+    "choices": ["Quicksort", "Selection sort", "Heap sort", "Merge sort"],
+    "answer": 3,
+    "timeLimit": 30,
+    "explanation": "Merge sort runs in O(n log n) even in the worst case and keeps equal elements in their original order. Quicksort's worst case is O(n^2), and heap sort is not stable."
+  },
+  {
+    "id": "advanced-06",
+    "text": "What does this Python code print?",
+    "code": "def f(n):\n    if n <= 1:\n        return 1\n    return n * f(n - 1)\n\nprint(f(5))",
+    "choices": ["120", "24", "60", "5"],
+    "answer": 0,
+    "timeLimit": 30,
+    "explanation": "f(5) = 5 * f(4) = 5 * 4 * 3 * 2 * 1 = 120. Each recursive call adds a frame to the call stack until the base case returns."
+  },
+  {
+    "id": "advanced-07",
+    "text": "Which regex matches a string made of exactly three digits and nothing else?",
+    "choices": ["\\d+3", "[0-2]{3}", "^\\d{3}$", "^\\d{1,2}$"],
+    "answer": 2,
+    "timeLimit": 30,
+    "explanation": "The anchors ^ and $ force the whole string to match, and \\d{3} requires exactly three digits. Without anchors, \\d{3} would also match inside longer strings."
+  },
+  {
+    "id": "advanced-08",
+    "text": "What does the HAVING clause do in this query?",
+    "code": "SELECT dept, COUNT(*) AS n\nFROM staff\nWHERE active = 1\nGROUP BY dept\nHAVING COUNT(*) > 2;",
+    "choices": ["Keeps only the first 2 rows", "Drops departments with <=2 active staff", "Sorts departments by count", "Counts NULL departments"],
+    "answer": 1,
+    "timeLimit": 45,
+    "explanation": "WHERE filters rows before grouping, and HAVING filters the groups afterwards. Only departments with more than two active staff remain."
+  },
+  {
+    "id": "advanced-09",
+    "text": "What is the order of the printed output?",
+    "code": "console.log('A');\nPromise.resolve().then(() => console.log('B'));\nsetTimeout(() => console.log('C'), 0);\nconsole.log('D');",
+    "choices": ["A B C D", "A D C B", "B A D C", "A D B C"],
+    "answer": 3,
+    "timeLimit": 45,
+    "explanation": "Synchronous code runs first (A, D). Promise callbacks (microtasks) run before timer callbacks (macrotasks), so B prints before C."
+  },
+  {
+    "id": "advanced-10",
+    "text": "Two threads each increment a shared counter 1000 times with no lock. What is most likely?",
+    "choices": ["Always the exact expected total", "Compile error", "Possible lost updates and a wrong total", "Deadlock every time"],
+    "answer": 2,
+    "timeLimit": 30,
+    "explanation": "Increment is a read-modify-write, so the threads can interleave and overwrite each other's updates. This is a race condition, fixed with a lock or atomic operations."
+  },
+  {
+    "id": "advanced-11",
+    "text": "Which expression creates a lazy generator instead of building a full list?",
+    "choices": ["(x for x in r)", "[x for x in r]", "list(range(n))", "{x for x in r}"],
+    "answer": 0,
+    "timeLimit": 20,
+    "explanation": "Parentheses create a generator expression that yields values on demand. Square brackets build the whole list in memory immediately."
+  },
+  {
+    "id": "advanced-12",
+    "text": "What is 6 & 3 (bitwise AND) in most programming languages?",
+    "choices": ["0", "2", "3", "5"],
+    "answer": 1,
+    "timeLimit": 20,
+    "explanation": "6 is 110 and 3 is 011 in binary. AND keeps only the bits set in both, giving 010, which is 2."
+  },
+  {
+    "id": "advanced-13",
+    "text": "What does this C program print?",
+    "code": "int x = 42;\nint *p = &x;\n*p = 7;\nprintf(\"%d\\n\", x);",
+    "choices": ["42", "Undefined", "7", "Address of x"],
+    "answer": 2,
+    "timeLimit": 30,
+    "explanation": "p holds the address of x, so writing through *p changes the value stored in x. Printing x then shows 7."
+  },
+  {
+    "id": "advanced-14",
+    "text": "Which HTTP status code tells the client it has sent too many requests and should slow down?",
+    "choices": ["403", "408", "503", "429"],
+    "answer": 3,
+    "timeLimit": 20,
+    "explanation": "429 Too Many Requests is used for rate limiting. 403 means forbidden, 408 means the client timed out, and 503 means the service is unavailable."
+  },
+  {
+    "id": "advanced-15",
+    "text": "What does git rebase do by default?",
+    "choices": ["Replays commits onto a new base", "Merges branches with a merge commit", "Deletes commits not on the remote", "Creates a new branch from HEAD"],
+    "answer": 0,
+    "timeLimit": 45,
+    "explanation": "Rebase takes your commits and reapplies them on top of another base commit, creating new commit objects with new hashes. This rewrites history, so avoid rebasing shared branches."
+  }
+]

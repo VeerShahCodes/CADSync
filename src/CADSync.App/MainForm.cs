@@ -38,6 +38,14 @@ internal sealed class MainForm : Form
     private readonly ContextMenuStrip _rowMenu = new();
     private readonly ListView _history = new();
     private readonly ListView _historyFiles = new();
+    private readonly Button _restoreBtn = new() { Text = "↺  Restore the version before this sync", AutoSize = true, MinimumSize = new Size(0, 34) };
+    private readonly ToolTip _tips = new();
+    private TeamPanel _teamPanel = null!;
+    private Team? _team;   // .cadsync\team.json on the team copy, null = no team (everyone can do everything)
+
+    /// <summary>Who you are on the team: the Google account you sync with (teams need Google Drive).</summary>
+    private string? MyEmail => _settings.UsesGoogle && _settings.GoogleAccount.Length > 0 ? Team.Normalize(_settings.GoogleAccount) : null;
+    private Team? ActiveTeam => _settings.UsesGoogle ? _team : null;
     private readonly ToolStripStatusLabel _status = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly ToolStripProgressBar _progress = new() { Visible = false, Width = 260 };
     private readonly Label _hint = new()
@@ -147,10 +155,20 @@ internal sealed class MainForm : Form
         var historyPage = new TabPage("History (who sent what)");
         historyPage.Controls.Add(BuildHistory());
 
+        // Team tab
+        var teamPage = new TabPage("Team");
+        _teamPanel = new TeamPanel(_settings, RemoteAsync, team => { _team = team; ApplyTeam(); });
+        teamPage.Controls.Add(_teamPanel);
+
         var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(16, 6) };
         tabs.TabPages.Add(filesPage);
         tabs.TabPages.Add(historyPage);
-        tabs.SelectedIndexChanged += (_, _) => { if (tabs.SelectedTab == historyPage) LoadHistory(); };
+        tabs.TabPages.Add(teamPage);
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            if (tabs.SelectedTab == historyPage) LoadHistory();
+            else if (tabs.SelectedTab == teamPage && !_busy) await _teamPanel.LoadAsync();
+        };
 
         var statusStrip = new StatusStrip { SizingGrip = true };
         statusStrip.Items.Add(_status);
@@ -260,7 +278,7 @@ internal sealed class MainForm : Form
         _historyFiles.Columns.Add("Size", S(90), HorizontalAlignment.Right);
         _history.SelectedIndexChanged += (_, _) => ShowHistoryEntry();
 
-        var restore = new Button { Text = "↺  Restore the version before this sync", AutoSize = true, MinimumSize = new Size(0, 34) };
+        var restore = _restoreBtn;
         var reveal = new Button { Text = "Save old version as…", AutoSize = true, MinimumSize = new Size(0, 34) };
         restore.Click += (_, _) => RestoreFromHistory();
         reveal.Click += (_, _) => SaveOldVersion();
@@ -336,6 +354,7 @@ internal sealed class MainForm : Form
     {
         _driveBox.Text = _settings.RemoteDescription;
         _remote = null;
+        _team = null;
         SaveSettings();
         _result = null;
         FillGrid();
@@ -437,9 +456,14 @@ internal sealed class MainForm : Form
             var remote = await RemoteAsync(token);
             if (remote is GoogleDriveRemote g) g.ScanStatus = phase;
             _result = await Task.Run(() => Comparer.CompareAsync(local, remote, filter, SyncDatabase.Load(local, remote.Identity), token, phase));
+            try { _team = Team.TryParse(await Task.Run(() => remote.ReadTeamFileAsync(token))); }
+            catch (Exception e) when (e is not OperationCanceledException) { /* keep the last known team */ }
+            TeamRules.Apply(ActiveTeam, MyEmail, _result.Rows);
             _status.Text = $"Compared at {DateTime.Now:HH:mm:ss} in {ProgressPanel.Clock(_progressPanel.Elapsed)}: {_result.Rows.Count} files checked.";
             if (_result.Errors.Count > 0)
                 _status.Text += $"  ⚠ {_result.Errors.Count} problem(s): {_result.Errors[0]}";
+            if (!TeamRules.CanSync(ActiveTeam, MyEmail))
+                _status.Text = $"You ({MyEmail}) aren't on this folder's CADSync team, so you can't sync. Ask the team leader to add you (Team tab).";
         }
         catch (OperationCanceledException)
         {
@@ -462,6 +486,7 @@ internal sealed class MainForm : Form
             SetBusy(false);
         }
         FillGrid();
+        ApplyTeam();
     }
 
     private void FillGrid()
@@ -485,7 +510,8 @@ internal sealed class MainForm : Form
             int i = _grid.Rows.Add(row.RelativePath,
                 row.Local is null ? "" : Fmt.Size(row.Local.Size), row.Local is null ? "—" : Fmt.Time(row.Local.ModifiedUtc),
                 "", row.Remote is null ? "" : Fmt.Size(row.Remote.Size), row.Remote is null ? "—" : Fmt.Time(row.Remote.ModifiedUtc),
-                Fmt.Describe(row.Change));
+                row.Suggested == SyncAction.DeleteOnDrive && !TeamRules.CanDeleteOnDrive(ActiveTeam, MyEmail)
+                    ? "🔒 Deleted here (only admins delete on Drive)" : Fmt.Describe(row.Change));
             _grid.Rows[i].Tag = row;
             _gridRows[row] = _grid.Rows[i];
             StyleRow(_grid.Rows[i]);
@@ -533,6 +559,12 @@ internal sealed class MainForm : Form
     private void UpdateSummary()
     {
         if (_result is null) { _summary.Text = ""; return; }
+        if (!TeamRules.CanSync(ActiveTeam, MyEmail))
+        {
+            _summary.Text = "🔒 You're not on this team yet. Ask the leader to add " + MyEmail;
+            _summary.ForeColor = Color.Firebrick;
+            return;
+        }
         int send = _result.Count(SyncAction.Send), get = _result.Count(SyncAction.Receive);
         int del = _result.Count(SyncAction.DeleteHere) + _result.Count(SyncAction.DeleteOnDrive);
         int conflicts = _result.Conflicts;
@@ -552,7 +584,7 @@ internal sealed class MainForm : Form
     private void UpdateButtons()
     {
         _compareBtn.Enabled = !_busy;
-        bool canSync = _result is not null && _result.Pending.Any();
+        bool canSync = _result is not null && _result.Pending.Any() && TeamRules.CanSync(ActiveTeam, MyEmail);
         _syncBtn.Enabled = _busy ? _cts is not null : canSync;
         _syncBtn.BackColor = _syncBtn.Enabled ? (_cts is not null ? Color.FromArgb(200, 60, 60) : Go) : Color.Silver;
         _compareBtn.BackColor = _compareBtn.Enabled ? Accent : Color.Silver;
@@ -582,6 +614,7 @@ internal sealed class MainForm : Form
 
         foreach (var action in new[] { SyncAction.Send, SyncAction.Receive, SyncAction.DeleteOnDrive, SyncAction.DeleteHere, SyncAction.Skip })
         {
+            if (!TeamRules.Allowed(ActiveTeam, MyEmail, action)) continue;   // e.g. members can't delete on Drive
             var applicable = selected.Where(r => r.PossibleActions.Contains(action)).ToList();
             if (applicable.Count == 0) continue;
             var label = Fmt.Describe(action) + (applicable.Count < selected.Count ? $"  ({applicable.Count} of {selected.Count})" : "");
@@ -590,7 +623,14 @@ internal sealed class MainForm : Form
         _rowMenu.Items.Add(new ToolStripSeparator());
         if (selected.Any(r => r.IsConflict))
             _rowMenu.Items.Add("Keep the newer copy", null, (_, _) => SetActions(selected.Where(r => r.IsConflict), r => r.NewerSide()));
-        _rowMenu.Items.Add("↺  Back to CADSync's choice", null, (_, _) => SetActions(selected, r => r.IsConflict ? SyncAction.Skip : r.Suggested));
+        _rowMenu.Items.Add("↺  Back to CADSync's choice", null, (_, _) =>
+        {
+            foreach (var r in selected) r.Action = r.IsConflict ? SyncAction.Skip : r.Suggested;
+            TeamRules.Apply(ActiveTeam, MyEmail, selected);
+            SetActions([], r => r.Action);
+        });
+        if (!TeamRules.CanDeleteOnDrive(ActiveTeam, MyEmail) && selected.Any(r => r.Suggested == SyncAction.DeleteOnDrive))
+            _rowMenu.Items.Add(new ToolStripMenuItem("🔒 Only admins can delete files on Drive") { Enabled = false });
         _rowMenu.Items.Add(new ToolStripSeparator());
         if (selected.Count == 1)
         {
@@ -615,6 +655,7 @@ internal sealed class MainForm : Form
     {
         if (_cts is not null) { _cts.Cancel(); _status.Text = "Stopping…"; return; }
         if (_result is null || _busy) return;
+        if (!TeamRules.CanSync(ActiveTeam, MyEmail)) return;
         var pending = _result.Pending.ToList();
         if (pending.Count == 0) return;
 
@@ -679,7 +720,7 @@ internal sealed class MainForm : Form
             var remote = await RemoteAsync(token);
             if (remote is GoogleDriveRemote g) g.TransferProgress = bytesNow;
             var runner = new SyncRunner(_settings.LocalFolder, remote,
-                SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName)
+                SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName, MyEmail)
             { KeepVersionsDays = _settings.KeepVersionsDays };
             report = await Task.Run(() => runner.RunAsync(rows, message, progress, token));
         }
@@ -730,6 +771,20 @@ internal sealed class MainForm : Form
             gr.DefaultCellStyle.BackColor = failed ? DeleteColor : Color.FromArgb(240, 240, 240);
             gr.DefaultCellStyle.ForeColor = failed ? Color.DarkRed : Color.Gray;
         }
+    }
+
+    /// <summary>Show what the team allows you to do (called when the team list changes).</summary>
+    private void ApplyTeam()
+    {
+        bool canRestore = TeamRules.CanRestore(ActiveTeam, MyEmail);
+        _restoreBtn.Text = canRestore ? "↺  Restore the version before this sync" : "🔒  Restore (admins only)";
+        _tips.SetToolTip(_restoreBtn, canRestore
+            ? "Put the selected file's older version back in your folder, then Sync sends it to everyone"
+            : "Only team admins and leaders can restore old versions");
+        var team = ActiveTeam;
+        Text = team is null ? "CADSync" : $"CADSync  ·  {team.Name}  ·  {TeamRules.Describe(team.RoleOf(MyEmail))}";
+        if (_result is not null && TeamRules.Apply(team, MyEmail, _result.Rows) > 0) FillGrid();
+        else { UpdateSummary(); UpdateButtons(); }
     }
 
     private void ShowHelp()
@@ -807,6 +862,13 @@ internal sealed class MainForm : Form
 
     private async void RestoreFromHistory()
     {
+        if (!TeamRules.CanRestore(ActiveTeam, MyEmail))
+        {
+            MessageBox.Show(this, "Only team admins and leaders can restore old versions.\n\n" +
+                "You can still use \"Save old version as…\" to look at it, or ask an admin to restore it.", "Restore",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         if (SelectedHistoryFile() is not var (entry, file)) return;
         if (file.PreviousRef is null)
         {

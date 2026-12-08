@@ -23,7 +23,7 @@ public sealed class SyncReport
 ///    version history, and deleted files go to Drive's trash.
 ///  * Downloads go to a temp file first, so a half-copied file never appears.
 /// </summary>
-public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDatabase db, string userName)
+public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDatabase db, string userName, string? userEmail = null)
 {
     public int KeepVersionsDays { get; set; } = 30;
     private readonly string _stamp = DateTime.Now.ToString(FolderRemote.StampFormat);
@@ -69,7 +69,8 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
 
         if (historyFiles.Count > 0)
         {
-            report.History = new HistoryEntry(userName, Environment.MachineName, DateTime.UtcNow, (message ?? "").Trim(), historyFiles);
+            report.History = new HistoryEntry(userName, Environment.MachineName, DateTime.UtcNow, (message ?? "").Trim(), historyFiles,
+                string.IsNullOrEmpty(userEmail) ? null : Team.Normalize(userEmail));
             try { await remote.WriteHistoryAsync(report.History, CancellationToken.None); }
             catch (Exception) { /* history is nice-to-have; never fail a sync over it */ }
         }

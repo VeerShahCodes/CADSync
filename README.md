@@ -182,6 +182,27 @@ the team folder on Drive. Leave that folder alone.
 
 ---
 
+## Team: leaders, admins and members
+
+![The Team tab](docs/team.png)
+
+The **Team** tab (needs Google Drive sign-in) shows everyone who syncs the Drive folder:
+role, Google Drive access, last sync and activity this week. The roster is stored on the
+Drive as `.cadsync/team.json`, so everyone sees the same team.
+
+- **Leader**: sets up the team, makes people admins or leaders, sets the team rules.
+- **Admin**: adds and removes members, restores old versions, deletes files on Drive.
+- **Member**: compares and syncs.
+- **Not on the team**: can Compare, can't Sync.
+
+Team rules (leader only): whether members can delete files on Drive (if not, their deletes
+are skipped, and on a shared drive they can be made Contributors so Google blocks deletes too),
+and whether members can restore old versions (off by default).
+
+**Add person…** can also share the shared drive with the new person, with the Drive role
+that matches their team role. CADSync's roles are enforced in the app; Google Drive's sharing
+roles are the hard lock.
+
 ## Settings
 
 Click **⚙ Settings** to change:

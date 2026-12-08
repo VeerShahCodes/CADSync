@@ -109,6 +109,10 @@ public sealed class FakeDrive : IRemoteStore
         return Task.FromResult<string?>($"trash:{n.Id}");
     }
 
+    public string? TeamJson { get; set; }
+    public Task<string?> ReadTeamFileAsync(CancellationToken ct) => Task.FromResult(TeamJson);
+    public Task WriteTeamFileAsync(string json, CancellationToken ct) { TeamJson = json; return Task.CompletedTask; }
+
     public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
         _history.Add(entry);

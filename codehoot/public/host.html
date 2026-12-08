@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodeHoot Host</title>
+  <link rel="stylesheet" href="/css/base.css">
+  <link rel="stylesheet" href="/css/host.css">
+</head>
+<body>
+
+  <section class="screen active" id="screen-connecting">
+    <div class="spinner" aria-hidden="true"></div>
+    <p class="connecting-text">Connecting…</p>
+  </section>
+
+  <section class="screen" id="screen-lobby">
+    <div class="card join-panel">
+      <div class="join-label">Join at</div>
+      <div id="join-url" class="join-url mono"></div>
+
+      <div class="join-label">Game code</div>
+      <div id="room-code" class="room-code mono">------</div>
+
+      <div class="lobby-meta">
+        <span id="lobby-count" class="pill">0 players</span>
+      </div>
+      <div id="lobby-players" class="player-list"></div>
+
+      <p class="hint">Players: open the link on your phone</p>
+      <button id="btn-start" class="btn btn-primary" type="button">Start game</button>
+    </div>
+  </section>
+
+  <section class="screen" id="screen-question">
+    <header class="q-header">
+      <span id="q-progress" class="pill mono">1 / 10</span>
+      <span id="q-timer" class="q-timer mono">--</span>
+    </header>
+    <div class="bar-track q-timer-track">
+      <div id="q-timer-bar" class="bar-fill"></div>
+    </div>
+
+    <h2 id="q-text" class="q-text"></h2>
+    <pre id="q-code" class="mono q-code" hidden></pre>
+
+    <div id="q-choices" class="q-choices">
+      <div class="tile c0" data-index="0"><span class="tile-shape" aria-hidden="true">▲</span><span class="tile-text"></span></div>
+      <div class="tile c1" data-index="1"><span class="tile-shape" aria-hidden="true">◆</span><span class="tile-text"></span></div>
+      <div class="tile c2" data-index="2"><span class="tile-shape" aria-hidden="true">●</span><span class="tile-text"></span></div>
+      <div class="tile c3" data-index="3"><span class="tile-shape" aria-hidden="true">■</span><span class="tile-text"></span></div>
+    </div>
+
+    <div id="q-answered" class="q-answered"></div>
+
+    <div id="reveal-bars" class="reveal-bars" hidden>
+      <div class="bar c0"><div class="bar-fill"></div><span class="bar-count">0</span></div>
+      <div class="bar c1"><div class="bar-fill"></div><span class="bar-count">0</span></div>
+      <div class="bar c2"><div class="bar-fill"></div><span class="bar-count">0</span></div>
+      <div class="bar c3"><div class="bar-fill"></div><span class="bar-count">0</span></div>
+    </div>
+    <p id="q-explanation" class="q-explanation" hidden></p>
+  </section>
+
+  <section class="screen" id="screen-leaderboard">
+    <h2 id="lb-title" class="lb-title">Leaderboard</h2>
+    <ol id="lb-list" class="lb-list"></ol>
+  </section>
+
+  <section class="screen" id="screen-end">
+    <h1 class="end-title">Final results</h1>
+    <div id="podium" class="podium"></div>
+    <ol id="final-list" class="lb-list"></ol>
+    <a id="btn-new" class="btn btn-primary" href="/">New game</a>
+  </section>
+
+  <footer id="host-footer" class="host-footer">
+    <button id="btn-advance" class="btn btn-primary" type="button">Reveal answer</button>
+    <button id="btn-end" class="btn btn-danger" type="button">End game</button>
+  </footer>
+
+  <span id="connection-status" class="conn-status"><span class="status-dot" aria-hidden="true"></span><span class="conn-text">Connecting</span></span>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/host/host.js"></script>
+</body>
+</html>

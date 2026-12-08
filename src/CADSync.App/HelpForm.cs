@@ -186,6 +186,7 @@ You do this once per PC. It takes about two minutes.
 ## What you need
 - **CADSync.exe** and **google-client.json** in the same folder (your team lead shares these, e.g. in the team Google Drive). Copy both to your PC, for example to your Desktop or a folder in Documents.
 - Your Google account must be **added to the CADSync app** by whoever set it up (see **Adding a teammate**). Otherwise Google says "Access blocked".
+- If your team uses the **Team** tab, a leader or admin also has to **add you to the team**, or you can look but not sync.
 
 ## Steps
 1. Double-click **CADSync.exe**. If Windows says "Windows protected your PC", click **More info → Run anyway** (it's not from the Microsoft Store, that's all).
@@ -288,7 +289,7 @@ The **History (who sent what)** tab lists every sync that changed the team folde
 ## Get an old version back
 1. Click a sync in the top list, then a file in the bottom list.
 2. Choose one:
-- **↺ Restore the version before this sync** puts the older copy back into your folder (your current copy is kept in .cadsync\versions). Then press **Sync** to send it to the team.
+- **↺ Restore the version before this sync** puts the older copy back into your folder (your current copy is kept in .cadsync\versions). Then press **Sync** to send it to the team. If your team has a leader, **only admins and leaders** can restore (the button says 🔒 Restore (admins only)). Ask an admin, or use Save old version as… to look at it.
 - **Save old version as…** downloads the older copy somewhere else, so you can open it next to the current one.
 
 ## Where old versions live
@@ -326,20 +327,46 @@ Settings are saved in %APPDATA%\CADSync\settings.json (just for you, on this PC)
 Click **☁ Google Drive…** again to pick another account, drive or folder. **Disconnect** signs CADSync out of a Google account on this PC (no files are touched).
 """),
 
+        new("Team: leaders, admins, members", """
+# Team: leaders, admins and members
+The **Team** tab shows everyone who uses CADSync with this Drive folder: their **role**, their **Google Drive access**, when they **last synced**, and how much they synced this week. People who synced but aren't on the team show in grey.
+
+## Setting up a team
+1. Connect to the team's Drive folder with **☁ Google Drive…** (teams need Google sign-in, so CADSync knows who each person is).
+2. Open the **Team** tab and click **Set up a team**. You become the **leader**.
+3. Click **＋ Add person…** for each teammate: their name, their Google account, and a role.
+The team list is saved on the Drive (in .cadsync\team.json), so everyone sees the same team.
+
+## What each role can do
+- **Member**: Compare and Sync. Can't restore old versions. Can't delete files on Drive if the leader turned that off.
+- **Admin**: everything a member can do, plus **restore old versions**, **delete files on Drive**, and **add or remove members**.
+- **Leader**: everything an admin can do, plus **make people admins or leaders** and change the **team rules**. A team always has at least one leader.
+- **Not on the team**: can Compare to look, but **can't Sync**. Ask a leader or admin to add you.
+
+## Team rules (leader only)
+Click **⚙ Team rules…**:
+- **Members can delete files on Google Drive**: if off, a member's deletes are skipped (the Why column says 🔒). On a shared drive, CADSync can also make members **Contributors**, so Google itself blocks their deletes.
+- **Members can restore old versions from History**: off by default, so only admins restore.
+
+> CADSync's roles are enforced in the app. The **Google Drive access** column is the real lock: someone with Content manager access could still change files on drive.google.com. Give people only the access they need.
+"""),
+
         new("Adding a teammate", """
 # Adding a teammate
-## 1. Allow their Google account (whoever set up CADSync does this)
-While the CADSync Google app is in **Testing** mode, only accounts on its list can sign in.
-1. Go to https://console.cloud.google.com/auth/audience?project=cadsync (signed in as the account that owns the CADSync project).
+Three things, once per person.
+
+## 1. Let their Google account sign in to CADSync
+While the CADSync Google app is in **Testing** mode, only accounts on its list can sign in. Whoever owns the CADSync Google Cloud project does this:
+1. Go to https://console.cloud.google.com/auth/audience?project=cadsync
 2. Under **Test users**, click **Add users**, type their Gmail address, and click **Save**. Up to 100 people.
+Without this, they see **"Access blocked: CADSync has not completed the Google verification process"**.
 
-## 2. Give them the program
-- Share **CADSync.exe** and **google-client.json** (put both in the team Google Drive, or send them).
-- They follow **First-time setup**.
-- Keep google-client.json **within the team**; don't post it publicly.
+## 2. Add them to the team and give them Drive access
+In the **Team** tab (admins and leaders), click **＋ Add person…**, type their name and Gmail, pick a role, and keep **"Also give them access to the team's Google Drive folder"** ticked. Google emails them an invite.
+Sharing works if you're a **Manager** of the shared drive (or own the folder). If it can't, share it yourself on drive.google.com: add them as a member of the shared drive.
 
-## 3. Share the folder
-They also need access to the CAD folder on Google Drive itself: add them as a **member of the shared drive** (or share the folder with them) with the **Content manager** or **Editor** role.
+## 3. Send them the download page
+**https://cadsync-website.vercel.app**: they download CADSync.exe and follow the setup steps there (or **First-time setup** here).
 
 > In Testing mode Google asks everyone to sign in again **every 7 days**. CADSync opens the browser for it automatically; just click your account.
 """),

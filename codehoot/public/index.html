@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodeHoot</title>
+  <link rel="stylesheet" href="/css/base.css">
+  <style>
+    .landing {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2rem;
+      padding: 2rem 1rem;
+      box-sizing: border-box;
+    }
+    .landing-header {
+      text-align: center;
+    }
+    .landing-header .tagline {
+      margin: 0.5rem 0 0;
+    }
+    .landing-cards {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1.25rem;
+      width: 100%;
+      max-width: 880px;
+    }
+    @media (min-width: 720px) {
+      .landing-cards {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+    .landing-card {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+    .landing-card h2 {
+      margin: 0;
+      font-size: 1.25rem;
+    }
+    .landing-card .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+    .landing-card .btn {
+      align-self: flex-start;
+    }
+    .landing-error {
+      min-height: 1.25em;
+      margin: 0;
+      color: #e21b3c;
+      font-size: 0.9rem;
+    }
+    .landing-footer {
+      margin: 0;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main class="landing">
+    <header class="landing-header">
+      <div class="brand">CodeHoot</div>
+      <p class="tagline muted">Learn to code, one question at a time.</p>
+    </header>
+
+    <div class="landing-cards">
+      <section class="card landing-card" aria-labelledby="host-title">
+        <h2 id="host-title">Host a game</h2>
+        <p class="muted">Project the quiz on a big screen and let players join from their phones.</p>
+        <div class="field">
+          <label class="label" for="count">Number of questions</label>
+          <select class="input" id="count" name="count">
+            <option value="5">5</option>
+            <option value="10" selected>10</option>
+            <option value="15">15</option>
+            <option value="20">20</option>
+            <option value="30">30</option>
+          </select>
+        </div>
+        <button class="btn btn-primary" id="btn-host" type="button">Start hosting</button>
+      </section>
+
+      <section class="card landing-card" aria-labelledby="join-title">
+        <h2 id="join-title">Join a game</h2>
+        <p class="muted">Enter the 6-digit code shown on the host screen.</p>
+        <form id="join-form" class="landing-card" novalidate>
+          <div class="field">
+            <label class="label" for="code">Game code</label>
+            <input
+              class="input"
+              id="code"
+              name="code"
+              type="text"
+              inputmode="numeric"
+              maxlength="6"
+              autocomplete="off"
+              pattern="\d{6}"
+              placeholder="123456"
+              aria-describedby="join-error"
+              required
+            >
+          </div>
+          <p class="landing-error" id="join-error" aria-live="polite"></p>
+          <button class="btn btn-primary" id="btn-join" type="submit">Join</button>
+        </form>
+      </section>
+    </div>
+
+    <p class="landing-footer muted">Code snippets, Big-O, Git, SQL and more.</p>
+  </main>
+
+  <script type="module" src="/js/landing.js"></script>
+</body>
+</html>

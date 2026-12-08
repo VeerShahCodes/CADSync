@@ -5,6 +5,7 @@ using Google.Apis.Download;
 using Google.Apis.Drive.v3;
 using Google.Apis.Upload;
 using DriveFile = Google.Apis.Drive.v3.Data.File;
+using Permission = Google.Apis.Drive.v3.Data.Permission;
 
 namespace CADSync.Core;
 
@@ -322,12 +323,18 @@ public sealed class GoogleDriveRemote : IRemoteStore
 
     // ------------------------------------------------------------------ history
 
+    private async Task<string?> MetaFolderAsync(bool create, CancellationToken ct)
+    {
+        if (_metaId is not null) return _metaId;
+        if (_rootId == "root") await ScanRootIdAsync(ct);
+        _metaId = NullIfEmpty(await FindOrCreateFolderAsync(_rootId, ExcludeFilter.MetaFolder, ct, create));
+        return _metaId;
+    }
+
     private async Task<string?> HistoryFolderAsync(bool create, CancellationToken ct)
     {
         if (_historyId is not null) return _historyId;
-        if (_rootId == "root") await ScanRootIdAsync(ct);
-        _metaId ??= NullIfEmpty(await FindOrCreateFolderAsync(_rootId, ExcludeFilter.MetaFolder, ct, create));
-        if (_metaId is null) return null;
+        if (await MetaFolderAsync(create, ct) is null) return null;
         _historyId = NullIfEmpty(await FindOrCreateFolderAsync(_metaId, "history", ct, create));
         return _historyId;
     }
@@ -383,6 +390,115 @@ public sealed class GoogleDriveRemote : IRemoteStore
                 if (HistoryLog.TryParse(json) is { } e) entries.Add(e);
             });
         return entries.OrderByDescending(e => e.TimeUtc).ToList();
+    }
+
+    // ------------------------------------------------------------------ team
+
+    private async Task<DriveFile?> TeamFileAsync(CancellationToken ct)
+    {
+        var meta = await MetaFolderAsync(create: false, ct);
+        if (meta is null) return null;
+        var found = await ListAllAsync(
+            $"'{Esc(meta)}' in parents and name = '{Team.FileName}' and trashed = false", "id,modifiedTime", ct, "modifiedTime desc");
+        return found.Count > 0 ? found[0] : null;
+    }
+
+    public async Task<string?> ReadTeamFileAsync(CancellationToken ct)
+    {
+        var f = await TeamFileAsync(ct);
+        if (f is null) return null;
+        using var ms = new MemoryStream();
+        var g = _svc.Files.Get(f.Id);
+        g.SupportsAllDrives = true;
+        var p = await g.DownloadAsync(ms, ct);
+        if (p.Status != DownloadStatus.Completed) throw p.Exception ?? new IOException("Couldn't read the team list.");
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    public async Task WriteTeamFileAsync(string json, CancellationToken ct)
+    {
+        var existing = await TeamFileAsync(ct);
+        using var ms = new MemoryStream(Encoding.UTF8.GetBytes(json));
+        if (existing is not null)
+        {
+            var u = _svc.Files.Update(new DriveFile(), existing.Id, ms, "application/json");
+            u.SupportsAllDrives = true;
+            Check(await u.UploadAsync(ct));
+        }
+        else
+        {
+            var meta = await MetaFolderAsync(create: true, ct);
+            var c = _svc.Files.Create(new DriveFile { Name = Team.FileName, Parents = [meta!] }, ms, "application/json");
+            c.SupportsAllDrives = true;
+            c.Fields = "id";
+            Check(await c.UploadAsync(ct));
+        }
+    }
+
+    // ------------------------------------------------------------------ sharing (who can open the Drive folder)
+
+    /// <summary>True if the team copy is on a shared drive (sharing is set on the whole drive).</summary>
+    public bool IsSharedDrive => _driveId is not null;
+
+    /// <summary>Shared drive: the drive. My Drive: the synced folder.</summary>
+    private async Task<string> ShareTargetAsync(CancellationToken ct)
+    {
+        if (_driveId is not null) return _driveId;
+        if (_rootId == "root") await ScanRootIdAsync(ct);
+        return _rootId;
+    }
+
+    /// <summary>Email (lower case) -> Drive role ("organizer", "fileOrganizer", "writer", "reader"...).</summary>
+    public async Task<Dictionary<string, (string Id, string Role)>> ListAccessAsync(CancellationToken ct)
+    {
+        var target = await ShareTargetAsync(ct);
+        var result = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
+        string? page = null;
+        do
+        {
+            var r = _svc.Permissions.List(target);
+            r.SupportsAllDrives = true;
+            r.Fields = "nextPageToken, permissions(id,emailAddress,role,type)";
+            r.PageToken = page;
+            var res = await r.ExecuteAsync(ct);
+            foreach (var perm in res.Permissions ?? [])
+                if (perm.Type is "user" or "group" && perm.EmailAddress is { Length: > 0 } e)
+                    result[Team.Normalize(e)] = (perm.Id, perm.Role);
+            page = res.NextPageToken;
+        } while (page is not null);
+        return result;
+    }
+
+    /// <summary>Give someone access, or change their access. Google emails them a link.</summary>
+    public async Task ShareAsync(string email, string role, string? note, CancellationToken ct)
+    {
+        var target = await ShareTargetAsync(ct);
+        var current = await ListAccessAsync(ct);
+        if (current.TryGetValue(Team.Normalize(email), out var have))
+        {
+            if (have.Role is "owner" or "organizer" || have.Role == role) return;   // never lower a manager/owner
+            var u = _svc.Permissions.Update(new Permission { Role = role }, target, have.Id);
+            u.SupportsAllDrives = true;
+            await u.ExecuteAsync(ct);
+            return;
+        }
+        var c = _svc.Permissions.Create(new Permission { Type = "user", Role = role, EmailAddress = email.Trim() }, target);
+        c.SupportsAllDrives = true;
+        c.SendNotificationEmail = true;
+        if (!string.IsNullOrWhiteSpace(note)) c.EmailMessage = note;
+        await c.ExecuteAsync(ct);
+    }
+
+    /// <summary>Take away someone's access (never removes an owner or manager).</summary>
+    public async Task<bool> UnshareAsync(string email, CancellationToken ct)
+    {
+        var target = await ShareTargetAsync(ct);
+        var current = await ListAccessAsync(ct);
+        if (!current.TryGetValue(Team.Normalize(email), out var have) || have.Role is "owner" or "organizer") return false;
+        var d = _svc.Permissions.Delete(target, have.Id);
+        d.SupportsAllDrives = true;
+        await d.ExecuteAsync(ct);
+        return true;
     }
 
     public async Task DownloadPreviousAsync(string previousRef, string destPath, CancellationToken ct)

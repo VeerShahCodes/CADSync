@@ -81,6 +81,18 @@ public sealed class FolderRemote : IRemoteStore
         return Task.FromResult<string?>(Path.GetRelativePath(VersionsRoot, backup));
     }
 
+    private string TeamPath => Path.Combine(Root, ExcludeFilter.MetaFolder, Team.FileName);
+
+    public Task<string?> ReadTeamFileAsync(CancellationToken ct) =>
+        Task.FromResult(File.Exists(TeamPath) ? File.ReadAllText(TeamPath) : null);
+
+    public Task WriteTeamFileAsync(string json, CancellationToken ct)
+    {
+        FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
+        FileOps.WriteAllTextAtomic(TeamPath, json);
+        return Task.CompletedTask;
+    }
+
     public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
         FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));

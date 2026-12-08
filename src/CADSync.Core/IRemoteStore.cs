@@ -41,6 +41,11 @@ public interface IRemoteStore
     /// <summary>Save an old version (from a HistoryFile.PreviousRef) to a local file.</summary>
     Task DownloadPreviousAsync(string previousRef, string destPath, CancellationToken ct);
 
+    /// <summary>The team roster (.cadsync	eam.json), or null if no team was set up.</summary>
+    Task<string?> ReadTeamFileAsync(CancellationToken ct);
+
+    Task WriteTeamFileAsync(string json, CancellationToken ct);
+
     /// <summary>Called once before a sync starts.</summary>
     void BeginRun();
 

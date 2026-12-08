@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d1117">
+  <title>CodeHoot</title>
+  <link rel="stylesheet" href="/css/base.css">
+  <link rel="stylesheet" href="/css/player.css">
+</head>
+<body>
+  <div id="p-status" class="status" role="status" aria-live="polite" data-state="connecting">
+    <span class="status-dot" aria-hidden="true"></span>
+    <span id="p-status-text" class="status-text">Connecting…</span>
+  </div>
+
+  <!-- Join -->
+  <section class="screen active" id="screen-join">
+    <h1 class="brand">CodeHoot</h1>
+    <form id="join-form" class="join-form" autocomplete="off">
+      <div class="field">
+        <label class="label" for="join-code">Game code</label>
+        <input class="input join-code" id="join-code" inputmode="numeric" maxlength="6" autocomplete="off">
+      </div>
+      <div class="field">
+        <label class="label" for="join-name">Your name</label>
+        <input class="input" id="join-name" maxlength="20" autocomplete="off" required>
+      </div>
+      <button id="btn-join" type="submit" class="btn btn-primary btn-block">Join</button>
+      <p id="join-error" class="error" role="alert" aria-live="assertive"></p>
+    </form>
+  </section>
+
+  <!-- Waiting in lobby -->
+  <section class="screen" id="screen-wait">
+    <h1 class="screen-title">You're in!</h1>
+    <p id="wait-name" class="wait-name"></p>
+    <p id="wait-msg" class="wait-msg">Waiting for the host to start…</p>
+    <div class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+  </section>
+
+  <!-- Answering -->
+  <section class="screen" id="screen-answer">
+    <div class="bar-track timer-track">
+      <div class="bar-fill" id="p-timer-bar"></div>
+    </div>
+    <div id="p-choices" class="choices">
+      <button type="button" class="choice c0" data-index="0" aria-label="Answer 1 red">
+        <span class="choice-shape" aria-hidden="true">▲</span>
+      </button>
+      <button type="button" class="choice c1" data-index="1" aria-label="Answer 2 blue">
+        <span class="choice-shape" aria-hidden="true">◆</span>
+      </button>
+      <button type="button" class="choice c2" data-index="2" aria-label="Answer 3 yellow">
+        <span class="choice-shape" aria-hidden="true">●</span>
+      </button>
+      <button type="button" class="choice c3" data-index="3" aria-label="Answer 4 green">
+        <span class="choice-shape" aria-hidden="true">■</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- Answer locked in -->
+  <section class="screen" id="screen-locked">
+    <div class="locked-check" aria-hidden="true">✓</div>
+    <h1 class="screen-title">Answer locked in</h1>
+    <p id="locked-msg" class="wait-msg">Waiting for the others…</p>
+  </section>
+
+  <!-- Result -->
+  <section class="screen" id="screen-result">
+    <div id="result-icon" class="result-icon" aria-hidden="true"></div>
+    <h1 id="result-title" class="result-title"></h1>
+    <p id="result-points" class="result-points"></p>
+    <div class="result-stats">
+      <div class="stat">
+        <span class="label">Score</span>
+        <span id="result-score" class="stat-value mono"></span>
+      </div>
+      <div class="stat">
+        <span class="label">Rank</span>
+        <span id="result-rank" class="stat-value mono"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Game over -->
+  <section class="screen" id="screen-end">
+    <h1 class="screen-title">Game over</h1>
+    <div class="result-stats">
+      <div class="stat">
+        <span class="label">Your rank</span>
+        <span id="end-rank" class="stat-value mono"></span>
+      </div>
+      <div class="stat">
+        <span class="label">Final score</span>
+        <span id="end-score" class="stat-value mono"></span>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast"></div>
+
+  <script type="module" src="/js/player/player.js"></script>
+</body>
+</html>

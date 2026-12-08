@@ -9,8 +9,9 @@ namespace CADSync.Core;
 public sealed record HistoryFile(string Path, string Change, long Size, string? PreviousRef = null);
 
 /// <summary>One sync that changed something on the team copy: who, when, why, which files.</summary>
+/// Email is the Google account that synced (empty for folder team copies and old entries).
 public sealed record HistoryEntry(
-    string User, string Machine, DateTime TimeUtc, string Message, List<HistoryFile> Files);
+    string User, string Machine, DateTime TimeUtc, string Message, List<HistoryFile> Files, string? Email = null);
 
 /// <summary>
 /// Shared activity log, stored next to the team files in .cadsync\history\ with ONE
