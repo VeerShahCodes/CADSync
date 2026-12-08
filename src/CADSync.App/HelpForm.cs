@@ -185,7 +185,7 @@ You do this once per PC. It takes about two minutes.
 
 ## What you need
 - **CADSync.exe** and **google-client.json** in the same folder (your team lead shares these, e.g. in the team Google Drive). Copy both to your PC, for example to your Desktop or a folder in Documents.
-- Your Google account must be **added to the CADSync app** by whoever set it up (see **Adding a teammate**). Otherwise Google says "Access blocked".
+- Any Google account can sign in. You need to be a **member of the team's shared drive** (or have the folder shared with you) to see the CAD.
 - If your team uses the **Team** tab, a leader or admin also has to **add you to the team**, or you can look but not sync.
 
 ## Steps
@@ -194,7 +194,7 @@ You do this once per PC. It takes about two minutes.
 3. Next to **This PC**, click **Browse…** and pick your Inventor project folder. If you don't have the CAD yet, make a new empty folder; everything gets downloaded into it.
 4. Next to **Google Drive**, click **☁ Google Drive…**. In that window:
 5. Click **➕ Add account…**. Your browser opens. Sign in with your Google account.
-6. Google may say **"Google hasn't verified this app"**. Click **Continue** (or **Advanced → Go to CADSync**). This is normal for an app the team made itself.
+6. Google says **"Google hasn't verified this app"**. Click **Advanced**, then **Go to CADSync (unsafe)**. This is normal for an app the team made itself.
 7. Allow CADSync to **see and edit your Google Drive files**, then go back to CADSync.
 8. Under **Drive**, pick the team's **shared drive** (or My Drive if the folder is yours).
 9. Under **Folder**, click **Browse…**, open the folders and pick the team CAD folder. Click **Choose this folder**, then **Connect**.
@@ -355,32 +355,27 @@ Click **⚙ Team rules…**:
 # Adding a teammate
 Three things, once per person.
 
-## 1. Let their Google account sign in to CADSync
-While the CADSync Google app is in **Testing** mode, only accounts on its list can sign in. Whoever owns the CADSync Google Cloud project does this:
-1. Go to https://console.cloud.google.com/auth/audience?project=cadsync
-2. Under **Test users**, click **Add users**, type their Gmail address, and click **Save**. Up to 100 people.
-Without this, they see **"Access blocked: CADSync has not completed the Google verification process"**.
+Any Google account can sign in to CADSync; nobody has to be added in Google Cloud. (Google allows up to 100 people to use an app it hasn't reviewed, which is plenty for a team.)
 
-## 2. Add them to the team and give them Drive access
+## 1. Add them to the team and give them Drive access
 In the **Team** tab (admins and leaders), click **＋ Add person…**, type their name and Gmail, pick a role, and keep **"Also give them access to the team's Google Drive folder"** ticked. Google emails them an invite.
 Sharing works if you're a **Manager** of the shared drive (or own the folder). If it can't, share it yourself on drive.google.com: add them as a member of the shared drive.
 
-## 3. Send them the download page
+## 2. Send them the download page
 **https://cadsync-website.vercel.app**: they download CADSync.exe and follow the setup steps there (or **First-time setup** here).
 
-> In Testing mode Google asks everyone to sign in again **every 7 days**. CADSync opens the browser for it automatically; just click your account.
 """),
 
         new("Troubleshooting", """
 # Troubleshooting
 ## "Access blocked: CADSync has not completed the Google verification process"
-Your Google account isn't on the test-user list yet. Ask whoever set up CADSync to add you (see **Adding a teammate**).
+You're using an older copy of CADSync from before it was published, or the app was switched back to testing. Download the latest CADSync.exe from https://cadsync-website.vercel.app and try again.
 
 ## "Google hasn't verified this app"
-Normal. Click **Continue** (or **Advanced → Go to CADSync**).
+Normal for an app a team made itself. Click **Advanced**, then **Go to CADSync (unsafe)**. CADSync only touches the Drive folder you pick.
 
-## The browser opens every week to sign in
-Normal while the app is in Testing mode. Click your account and you're done.
+## The browser opens to sign in again
+Google sometimes asks again (for example after you change your password). Click your account and you're done.
 
 ## "The file is open in another program"
 Close it in Inventor (or wherever it's open) and press Sync again. Other files still sync.

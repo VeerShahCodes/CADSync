@@ -56,9 +56,12 @@ about 5 minutes and is free. Everyone else just uses the file it produces.
    * Application type: **Desktop app**, name `CADSync` → **Create**.
    * **Download JSON** and rename the file to **`google-client.json`**.
 6. If you chose **External**, go to **Audience** and either:
-   * **Publish app** (recommended). Teammates see a "Google hasn't verified this
-     app" screen the first time: click **Advanced → Go to CADSync (unsafe)**.
-     That's normal for a team-made app. Sign-ins then last indefinitely.
+   * **Publish app** (recommended). Google first wants a homepage and privacy
+     policy link under **Branding** (you can point both at the CADSync website,
+     `https://cadsync-website.vercel.app` and `.../privacy`). Teammates see a
+     "Google hasn't verified this app" screen the first time: click
+     **Advanced → Go to CADSync (unsafe)**. That's normal for a team-made app.
+     Sign-ins then last indefinitely. Unverified apps are capped at 100 users.
    * or stay in **Testing** and add each teammate's email under **Test users**.
      In Testing mode Google ends sign-ins after **7 days**, so people have to
      sign in again weekly (CADSync opens the browser for that automatically).
