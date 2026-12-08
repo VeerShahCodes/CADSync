@@ -20,3 +20,6 @@ website/
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Unrelated project folder, not part of CADSync
+codehoot/
