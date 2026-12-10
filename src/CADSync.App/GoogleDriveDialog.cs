@@ -298,7 +298,9 @@ internal sealed class GoogleDriveDialog : Form
     {
         if (_accountList.SelectedItem is not string email || _driveList.SelectedItem is not DriveChoice drive || _folderId.Length == 0) return;
         if (_folderPath == "\\" && MessageBox.Show(this,
-                $"Sync the WHOLE of \"{drive.Name}\"?\n\nUsually you pick the team's CAD folder inside it with Browse….",
+                $"Sync the whole drive \"{drive.Name}\"?\n\n" +
+                "Yes if this drive is just for this CAD project.\n" +
+                "No if the CAD files are in a folder inside it: then pick that folder with Browse….",
                 "Whole drive?", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         _settings.RemoteType = "google";
         _settings.GoogleAccount = email;

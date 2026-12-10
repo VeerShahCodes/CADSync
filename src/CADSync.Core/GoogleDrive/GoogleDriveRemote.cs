@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using Google;
@@ -30,10 +31,11 @@ public sealed class GoogleDriveRemote : IRemoteStore
 
     private sealed record Item(string Id, FileStamp Stamp, string? Md5, string? HeadRevision);
 
-    // Filled by ScanAsync, kept up to date by uploads/deletes.
-    private readonly Dictionary<string, Item> _files = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _folders = new(StringComparer.OrdinalIgnoreCase);  // rel folder -> id
-    private string? _metaId, _historyId;
+    // Filled by ScanAsync, kept up to date by uploads/deletes (several files sync at once, so thread-safe).
+    private readonly ConcurrentDictionary<string, Item> _files = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _folders = new(StringComparer.OrdinalIgnoreCase);  // rel folder -> id
+    private readonly SemaphoreSlim _folderLock = new(1, 1);   // one folder created at a time, so no duplicates
+    private string? _metaId, _historyId, _activeId;
 
     public GoogleDriveRemote(DriveService service, string? sharedDriveId, string folderId, string displayName)
     {
@@ -50,8 +52,14 @@ public sealed class GoogleDriveRemote : IRemoteStore
     /// <summary>"Reading Google Drive… 12 folders, 340 files" while scanning.</summary>
     public IProgress<string>? ScanStatus { get; set; }
 
-    /// <summary>Bytes sent/received so far of the file being uploaded or downloaded.</summary>
-    public IProgress<long>? TransferProgress { get; set; }
+    /// <summary>Bytes sent/received so far of each file being uploaded or downloaded.</summary>
+    public IProgress<(string Path, long Bytes)>? TransferProgress { get; set; }
+
+    /// <summary>
+    /// Each Drive request takes a fraction of a second however small the file, so several
+    /// files go at once. More than this risks Google's "too many requests" limit.
+    /// </summary>
+    public int MaxParallelTransfers => 6;
 
     private const int ChunkSize = 1024 * 1024;          // downloads report progress about every 1 MB
     private const int UploadChunkSize = 4 * 1024 * 1024; // uploads every 4 MB (each chunk is a request)
@@ -106,7 +114,7 @@ public sealed class GoogleDriveRemote : IRemoteStore
         _files.Clear();
         _folders.Clear();
         _folders[""] = _rootId;
-        _metaId = _historyId = null;
+        _metaId = _historyId = _activeId = null;
         var result = new Dictionary<string, RemoteFile>(StringComparer.OrdinalIgnoreCase);
         var idToRel = new Dictionary<string, string> { [_rootId] = "" };
         var pending = new List<string> { _rootId };
@@ -118,7 +126,8 @@ public sealed class GoogleDriveRemote : IRemoteStore
             var batch = pending.Take(ParentsPerQuery).ToList();
             pending.RemoveRange(0, batch.Count);
             var q = "(" + string.Join(" or ", batch.Select(id => $"'{Esc(id)}' in parents")) + ") and trashed = false";
-            foreach (var f in await ListAllAsync(q, FileFields, ct))
+            // Oldest first, so if a folder exists twice everyone uses the same (oldest) one.
+            foreach (var f in await ListAllAsync(q, FileFields, ct, "createdTime"))
             {
                 var parent = f.Parents?.FirstOrDefault(idToRel.ContainsKey);
                 if (parent is null || f.Id is null) continue;
@@ -216,7 +225,7 @@ public sealed class GoogleDriveRemote : IRemoteStore
         var g = _svc.Files.Get(item.Id);
         g.SupportsAllDrives = true;
         g.MediaDownloader.ChunkSize = ChunkSize;
-        g.MediaDownloader.ProgressChanged += p => TransferProgress?.Report(p.BytesDownloaded);
+        g.MediaDownloader.ProgressChanged += p => TransferProgress?.Report((rel, p.BytesDownloaded));
         await DownloadTo(destPath, s => g.DownloadAsync(s, ct));
     }
 
@@ -245,7 +254,7 @@ public sealed class GoogleDriveRemote : IRemoteStore
                 var req = _svc.Files.Update(new DriveFile { ModifiedTimeDateTimeOffset = new DateTimeOffset(modified) }, item.Id, fs, mime);
                 req.SupportsAllDrives = true;
                 req.ChunkSize = UploadChunkSize;
-                req.ProgressChanged += p => TransferProgress?.Report(p.BytesSent);
+                req.ProgressChanged += p => TransferProgress?.Report((rel, p.BytesSent));
                 req.Fields = FileFields;
                 Check(await req.UploadAsync(ct));
                 result = req.ResponseBody;
@@ -261,16 +270,47 @@ public sealed class GoogleDriveRemote : IRemoteStore
                 var req = _svc.Files.Create(meta, fs, mime);
                 req.SupportsAllDrives = true;
                 req.ChunkSize = UploadChunkSize;
-                req.ProgressChanged += p => TransferProgress?.Report(p.BytesSent);
+                req.ProgressChanged += p => TransferProgress?.Report((rel, p.BytesSent));
                 req.Fields = FileFields;
                 Check(await req.UploadAsync(ct));
                 result = req.ResponseBody;
+                await CheckNoTwinAsync(parent, rel, result, ct);
             }
         }
         var stamp = new FileStamp(result.Size ?? new FileInfo(localPath).Length,
             result.ModifiedTimeDateTimeOffset?.UtcDateTime ?? modified);
         _files[rel] = new Item(result.Id, stamp, result.Md5Checksum, result.HeadRevisionId);
         return new UploadResult(stamp, previous);
+    }
+
+    /// <summary>
+    /// Drive allows two files with the same name in a folder. If someone else sent a new file
+    /// with the same name at the same moment, don't leave two copies behind silently.
+    /// </summary>
+    private async Task CheckNoTwinAsync(string parentId, string rel, DriveFile mine, CancellationToken ct)
+    {
+        var twins = (await ListAllAsync(
+                $"'{Esc(parentId)}' in parents and name = '{Esc(Path.GetFileName(rel))}' and mimeType != '{FolderMime}' and trashed = false",
+                "id,md5Checksum", ct))
+            .Where(f => f.Id != mine.Id).ToList();
+        if (twins.Count == 0) return;
+        if (twins.Any(t => t.Md5Checksum is not null && t.Md5Checksum == mine.Md5Checksum))
+        {
+            // The exact same file: drop our extra copy.
+            try
+            {
+                var t = _svc.Files.Update(new DriveFile { Trashed = true }, mine.Id);
+                t.SupportsAllDrives = true;
+                t.Fields = "id";
+                await t.ExecuteAsync(ct);
+                _files.TryRemove(rel, out _);
+            }
+            catch (GoogleApiException) { }
+            return;
+        }
+        throw new SyncConflictException(
+            $"Someone else sent a different \"{Path.GetFileName(rel)}\" at the same moment, so Google Drive now has two. " +
+            "Press Compare: CADSync uses the newer one and lists the problem; delete the wrong copy on Google Drive.");
     }
 
     private static void Check(IUploadProgress p)
@@ -286,14 +326,23 @@ public sealed class GoogleDriveRemote : IRemoteStore
         req.SupportsAllDrives = true;
         req.Fields = "id";
         await req.ExecuteAsync(ct);
-        _files.Remove(rel);
+        _files.TryRemove(rel, out _);
         return $"trash:{item.Id}";
     }
 
     private async Task<string> EnsureFolderAsync(string relDir, CancellationToken ct)
     {
         if (_folders.TryGetValue(relDir, out var id)) return id;
-        var parent = await EnsureFolderAsync(Path.GetDirectoryName(relDir) ?? "", ct);
+        // Two files in the same new folder must not both create it (Drive allows duplicate names).
+        await _folderLock.WaitAsync(ct);
+        try { return await EnsureFolderLockedAsync(relDir, ct); }
+        finally { _folderLock.Release(); }
+    }
+
+    private async Task<string> EnsureFolderLockedAsync(string relDir, CancellationToken ct)
+    {
+        if (_folders.TryGetValue(relDir, out var id)) return id;
+        var parent = await EnsureFolderLockedAsync(Path.GetDirectoryName(relDir) ?? "", ct);
         id = await FindOrCreateFolderAsync(parent, Path.GetFileName(relDir), ct);
         _folders[relDir] = id;
         return id;
@@ -301,11 +350,28 @@ public sealed class GoogleDriveRemote : IRemoteStore
 
     private async Task<string> FindOrCreateFolderAsync(string parentId, string name, CancellationToken ct, bool create = true)
     {
-        var existing = await ListAllAsync(
-            $"'{Esc(parentId)}' in parents and name = '{Esc(name)}' and mimeType = '{FolderMime}' and trashed = false", "id", ct);
+        var q = $"'{Esc(parentId)}' in parents and name = '{Esc(name)}' and mimeType = '{FolderMime}' and trashed = false";
+        // If there are several (two PCs created it at the same moment), everyone uses the oldest.
+        var existing = await ListAllAsync(q, "id", ct, "createdTime");
         if (existing.Count > 0) return existing[0].Id;
         if (!create) return "";
-        return await GoogleAccounts.CreateFolderAsync(_svc, parentId, name, ct);
+        var mine = await GoogleAccounts.CreateFolderAsync(_svc, parentId, name, ct);
+
+        // Did someone else create the same folder at the same moment? Then use theirs if it's older.
+        var now = await ListAllAsync(q, "id", ct, "createdTime");
+        var oldest = now.Count > 0 ? now[0].Id : mine;
+        if (oldest != mine)
+        {
+            try
+            {
+                var t = _svc.Files.Update(new DriveFile { Trashed = true }, mine);
+                t.SupportsAllDrives = true;
+                t.Fields = "id";
+                await t.ExecuteAsync(ct);
+            }
+            catch (GoogleApiException) { /* an empty extra folder; Compare ignores it (it uses the oldest) */ }
+        }
+        return oldest;
     }
 
     private static string MimeFor(string rel) => Path.GetExtension(rel).ToLowerInvariant() switch
@@ -432,6 +498,84 @@ public sealed class GoogleDriveRemote : IRemoteStore
             c.SupportsAllDrives = true;
             c.Fields = "id";
             Check(await c.UploadAsync(ct));
+        }
+    }
+
+    // ------------------------------------------------------------------ who is syncing right now
+
+    private async Task<string?> ActiveFolderAsync(bool create, CancellationToken ct)
+    {
+        if (_activeId is not null) return _activeId;
+        var meta = await MetaFolderAsync(create, ct);
+        if (meta is null) return null;
+        _activeId = NullIfEmpty(await FindOrCreateFolderAsync(meta, "active", ct, create));
+        return _activeId;
+    }
+
+    public async Task<List<ActiveSync>> ListActiveSyncsAsync(CancellationToken ct)
+    {
+        var folder = await ActiveFolderAsync(create: false, ct);
+        if (folder is null) return [];
+        var files = await ListAllAsync($"'{Esc(folder)}' in parents and trashed = false", "id,modifiedTime", ct);
+        var notes = new ConcurrentBag<ActiveSync>();
+        await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct },
+            async (f, token) =>
+            {
+                try
+                {
+                    using var ms = new MemoryStream();
+                    var g = _svc.Files.Get(f.Id);
+                    g.SupportsAllDrives = true;
+                    var p = await g.DownloadAsync(ms, token);
+                    if (p.Status != DownloadStatus.Completed) return;
+                    if (ActiveSync.TryParse(Encoding.UTF8.GetString(ms.ToArray())) is { } a)
+                        notes.Add(a with { Handle = f.Id, WrittenUtc = f.ModifiedTimeDateTimeOffset?.UtcDateTime ?? default });
+                }
+                catch (GoogleApiException) { /* removed while we looked */ }
+            });
+        return notes.ToList();
+    }
+
+    public async Task<ActiveSync> SaveActiveSyncAsync(string? handle, ActiveSync note, CancellationToken ct)
+    {
+        using var ms = new MemoryStream(Encoding.UTF8.GetBytes(note.Serialize()));
+        DriveFile saved;
+        if (handle is not null)
+        {
+            var u = _svc.Files.Update(new DriveFile(), handle, ms, "application/json");
+            u.SupportsAllDrives = true;
+            u.Fields = "id,modifiedTime";
+            Check(await u.UploadAsync(ct));
+            saved = u.ResponseBody;
+        }
+        else
+        {
+            var folder = await ActiveFolderAsync(create: true, ct);
+            var c = _svc.Files.Create(new DriveFile { Name = $"{note.Id}.json", Parents = [folder!] }, ms, "application/json");
+            c.SupportsAllDrives = true;
+            c.Fields = "id,modifiedTime";
+            Check(await c.UploadAsync(ct));
+            saved = c.ResponseBody;
+        }
+        return note with { Handle = saved.Id, WrittenUtc = saved.ModifiedTimeDateTimeOffset?.UtcDateTime ?? default };
+    }
+
+    public async Task RemoveActiveSyncAsync(string handle, CancellationToken ct)
+    {
+        try
+        {
+            var d = _svc.Files.Delete(handle);
+            d.SupportsAllDrives = true;
+            await d.ExecuteAsync(ct);
+        }
+        catch (GoogleApiException e) when (e.HttpStatusCode == HttpStatusCode.NotFound) { }
+        catch (GoogleApiException e) when (e.HttpStatusCode == HttpStatusCode.Forbidden)
+        {
+            // Not allowed to delete for good: the trash is fine too (throws if that isn't allowed either).
+            var t = _svc.Files.Update(new DriveFile { Trashed = true }, handle);
+            t.SupportsAllDrives = true;
+            t.Fields = "id";
+            await t.ExecuteAsync(ct);
         }
     }
 

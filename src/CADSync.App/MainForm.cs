@@ -41,6 +41,20 @@ internal sealed class MainForm : Form
     private readonly Button _restoreBtn = new() { Text = "↺  Restore the version before this sync", AutoSize = true, MinimumSize = new Size(0, 34) };
     private readonly ToolTip _tips = new();
     private TeamPanel _teamPanel = null!;
+
+    // Who else is syncing this team copy right now (checked every few seconds).
+    private SyncPresence? _presence;
+    private IRemoteStore? _presenceFor;
+    private readonly System.Windows.Forms.Timer _othersTimer = new() { Interval = 8000 };
+    // A full-width strip under the buttons: "🔄 Alex is syncing: 40 of 120 files".
+    private readonly Label _othersLabel = new()
+    {
+        Dock = DockStyle.Top, AutoSize = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft,
+        Padding = new Padding(16, 0, 8, 0), Font = new Font("Segoe UI Semibold", 10.5f), Visible = false,
+    };
+    private List<ActiveSync> _others = [];
+    private bool _checkingOthers;
+    private string _finishedWho = "";
     private Team? _team;   // .cadsync\team.json on the team copy, null = no team (everyone can do everything)
 
     /// <summary>Who you are on the team: the Google account you sync with (teams need Google Drive).</summary>
@@ -71,6 +85,81 @@ internal sealed class MainForm : Form
         _driveBox.Text = _settings.RemoteDescription;
         UpdateButtons();
         Shown += (_, _) => OnFirstShown();
+        _othersTimer.Tick += async (_, _) => await RefreshOthersAsync();
+        FormClosing += OnClosing;
+    }
+
+    /// <summary>Closing while a sync runs: ask first, then stop it and tell teammates we're done.</summary>
+    private void OnClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (_cts is null || _presence is not { IsSyncing: true } presence) return;
+        if (MessageBox.Show(this,
+                "A sync is still running. Stop it and close CADSync?\n\n" +
+                "Files already synced stay synced. The rest are synced next time.",
+                "CADSync", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+        {
+            e.Cancel = true;
+            return;
+        }
+        _cts.Cancel();
+        try { Task.Run(presence.StopAsync).Wait(TimeSpan.FromSeconds(5)); } catch { }
+    }
+
+    // ------------------------------------------------------------------ who else is syncing
+
+    private SyncPresence PresenceFor(IRemoteStore remote)
+    {
+        if (_presence is null || !ReferenceEquals(_presenceFor, remote))
+        {
+            _presence = new SyncPresence(remote, _settings.UserName, MyEmail, Environment.MachineName);
+            _presenceFor = remote;
+        }
+        return _presence;
+    }
+
+    /// <summary>Look (in the background) for teammates who are syncing the same team copy.</summary>
+    private async Task RefreshOthersAsync()
+    {
+        var remote = _remote;
+        if (_checkingOthers || remote is null || _presence is { IsSyncing: true }) return;
+        _checkingOthers = true;
+        try
+        {
+            var presence = PresenceFor(remote);
+            var now = await Task.Run(() => presence.OthersAsync(CancellationToken.None));
+            if (!ReferenceEquals(remote, _remote)) return;   // switched folders meanwhile
+            var finished = _others.Where(o => now.All(n => n.Id != o.Id)).ToList();
+            _others = now;
+            ShowOthers(finished);
+        }
+        catch (Exception) { /* offline for a moment: keep showing what we last knew */ }
+        finally { _checkingOthers = false; }
+    }
+
+    private void ShowOthers(List<ActiveSync>? justFinished = null)
+    {
+        if (_others.Count > 0)
+        {
+            var first = _others[0];
+            _othersLabel.Text = "🔄  " + first.Describe() + (_others.Count > 1 ? $"  (+{_others.Count - 1} more)" : "");
+            _othersLabel.ForeColor = Color.FromArgb(138, 74, 0);
+            _othersLabel.BackColor = Color.FromArgb(255, 241, 196);
+            _othersLabel.Text += "   ·   Wait for them to finish before you sync.";
+            _othersLabel.Visible = true;
+            _tips.SetToolTip(_othersLabel, string.Join("\n", _others.Select(o =>
+                $"{o.Describe()}  (started {Fmt.Time(o.StartedUtc)})")) +
+                "\n\nWait until they finish, then press Compare to get their changes.");
+        }
+        else if (justFinished is { Count: > 0 })
+        {
+            _finishedWho = justFinished[0].Who;
+            _othersLabel.Text = $"✓  {_finishedWho} finished syncing. Press Compare to get their changes.";
+            _othersLabel.ForeColor = Accent;
+            _othersLabel.BackColor = Color.FromArgb(226, 238, 253);
+            _othersLabel.Visible = true;
+            _tips.SetToolTip(_othersLabel, "");
+        }
+        else if (_othersLabel.ForeColor != Accent) _othersLabel.Visible = false;
     }
 
     // ------------------------------------------------------------------ layout
@@ -170,11 +259,15 @@ internal sealed class MainForm : Form
             else if (tabs.SelectedTab == teamPage && !_busy) await _teamPanel.LoadAsync();
         };
 
-        var statusStrip = new StatusStrip { SizingGrip = true };
+        // No sizing grip: with it, the spring label no longer fits once the progress bar hides, and
+        // WinForms then drops the label completely (the "Synced N files" message never showed).
+        var statusStrip = new StatusStrip { SizingGrip = false };
         statusStrip.Items.Add(_status);
         statusStrip.Items.Add(_progress);
 
         Controls.Add(tabs);
+        _othersLabel.Height = Font.Height + 14;
+        Controls.Add(_othersLabel);   // docked below the buttons
         Controls.Add(barRow);
         Controls.Add(folders);
         Controls.Add(statusStrip);
@@ -208,13 +301,13 @@ internal sealed class MainForm : Form
         _grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(204, 228, 255);
         _grid.DefaultCellStyle.SelectionForeColor = Color.Black;
 
-        // Every column except File sizes itself to its content (works at any display scaling);
-        // File takes the rest of the width.
+        // Every column except File is sized to its content after the list is filled (FitColumns);
+        // File takes the rest of the width. (Sizing on every added row froze the window for big lists.)
         DataGridViewTextBoxColumn Col(string name, string header, int width, bool fill = false,
             DataGridViewContentAlignment align = DataGridViewContentAlignment.MiddleLeft) => new()
         {
             Name = name, HeaderText = header, Width = width,
-            AutoSizeMode = fill ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.AllCells,
+            AutoSizeMode = fill ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.None,
             DefaultCellStyle = { Alignment = align }, SortMode = DataGridViewColumnSortMode.Automatic,
         };
         _grid.Columns.Add(Col("file", "File", 260, fill: true));
@@ -307,6 +400,7 @@ internal sealed class MainForm : Form
             else _settings.UserName = Environment.UserName;
             SaveSettings();
         }
+        _othersTimer.Start();
         if (FoldersReady(quiet: true)) await CompareAsync();
         else
         {
@@ -355,6 +449,8 @@ internal sealed class MainForm : Form
         _driveBox.Text = _settings.RemoteDescription;
         _remote = null;
         _team = null;
+        _others = [];
+        _othersLabel.Visible = false;
         SaveSettings();
         _result = null;
         FillGrid();
@@ -487,6 +583,8 @@ internal sealed class MainForm : Form
         }
         FillGrid();
         ApplyTeam();
+        if (_othersLabel.ForeColor == Accent) _othersLabel.Visible = false;   // "X finished": you just compared
+        await RefreshOthersAsync();
     }
 
     private void FillGrid()
@@ -505,17 +603,28 @@ internal sealed class MainForm : Form
             .Where(r => _showSame.Checked || r.Change != ChangeKind.Same)
             // Conflicts first, then by folder/name.
             .OrderBy(r => r.IsConflict ? 0 : 1).ThenBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase);
+        var built = new List<DataGridViewRow>();
         foreach (var row in rows)
         {
-            int i = _grid.Rows.Add(row.RelativePath,
+            var gr = new DataGridViewRow();
+            gr.CreateCells(_grid, row.RelativePath,
                 row.Local is null ? "" : Fmt.Size(row.Local.Size), row.Local is null ? "—" : Fmt.Time(row.Local.ModifiedUtc),
                 "", row.Remote is null ? "" : Fmt.Size(row.Remote.Size), row.Remote is null ? "—" : Fmt.Time(row.Remote.ModifiedUtc),
                 row.Suggested == SyncAction.DeleteOnDrive && !TeamRules.CanDeleteOnDrive(ActiveTeam, MyEmail)
                     ? "🔒 Deleted here (only admins delete on Drive)" : Fmt.Describe(row.Change));
-            _grid.Rows[i].Tag = row;
-            _gridRows[row] = _grid.Rows[i];
-            StyleRow(_grid.Rows[i]);
+            gr.Height = _grid.RowTemplate.Height;
+            gr.Tag = row;
+            built.Add(gr);
         }
+        // Adding all rows at once is much faster than one by one. Cells can only be found
+        // by column name once the row is in the grid, so styling comes after.
+        _grid.Rows.AddRange([.. built]);
+        foreach (DataGridViewRow gr in _grid.Rows)
+        {
+            _gridRows[(CompareRow)gr.Tag!] = gr;
+            StyleRow(gr);
+        }
+        FitColumns();
         _grid.ResumeLayout();
         _grid.ClearSelection();
 
@@ -525,6 +634,18 @@ internal sealed class MainForm : Form
             _hint.Visible = false;
         UpdateSummary();
         UpdateButtons();
+    }
+
+    /// <summary>Size the columns to their contents once (the longest Action text is included, so ticks fit).</summary>
+    private void FitColumns()
+    {
+        foreach (DataGridViewColumn c in _grid.Columns)
+        {
+            if (c.AutoSizeMode == DataGridViewAutoSizeColumnMode.Fill) continue;
+            _grid.AutoResizeColumn(c.Index, DataGridViewAutoSizeColumnMode.AllCells);
+            if (c.Name == "action")
+                c.Width = Math.Max(c.Width, TextRenderer.MeasureText("⏳  ✕ Deleting on this PC…", c.DefaultCellStyle.Font ?? Font).Width + S(16));
+        }
     }
 
     private void ShowHint(string text)
@@ -659,6 +780,20 @@ internal sealed class MainForm : Form
         var pending = _result.Pending.ToList();
         if (pending.Count == 0) return;
 
+        // A teammate synced after you pressed Compare: the list is out of date.
+        if (_othersLabel.Visible && _othersLabel.ForeColor == Accent)
+        {
+            if (MessageBox.Show(this,
+                    $"{_finishedWho} synced after you pressed Compare, so this list may be out of date.\n\n" +
+                    "Compare again now? (Recommended. Choose No to sync anyway: files they changed are skipped safely.)",
+                    "Compare again?", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            {
+                await CompareAsync();
+                return;
+            }
+            _othersLabel.Visible = false;
+        }
+
         // Confirmations
         int conflicts = _result.Conflicts;
         if (conflicts > 0 && MessageBox.Show(this,
@@ -688,29 +823,50 @@ internal sealed class MainForm : Form
         SetBusy(true, "Syncing…");
         _progress.Maximum = 1000;
         _progressPanel.StartSync(pending.Count, pending.Sum(r => r.BytesToCopy));
-        int marked = 0, markedFailed = 0;
+        // Several files are in flight at once: tick each one off in the list as it finishes.
+        var active = new List<CompareRow>();                                   // started, not finished (oldest first)
+        var finished = new HashSet<CompareRow>();
+        var inFlightBytes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var finishedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        SyncPresence? presence = null;
+        List<ActiveSync>? busyWith = null;
         var progress = new Progress<SyncProgress>(p =>
         {
-            // Tick off finished files in the list, newest failures last.
-            int newFailed = p.Failed - markedFailed;
-            for (int k = marked; k < p.Done && k < pending.Count; k++)
-                MarkRow(pending[k], k >= p.Done - newFailed ? "✕  Failed" : "✓  Done", k >= p.Done - newFailed);
-            marked = Math.Max(marked, p.Done);
-            markedFailed = p.Failed;
-
-            string label = "";
-            if (p.Done < pending.Count && p.CurrentFile.Length > 0)
+            presence?.Report(p.Done, p.Total);
+            if (p.Row is { } row)
             {
-                var row = pending[p.Done];
-                label = $"{Verb(row.Action)}  {row.RelativePath}";
-                MarkRow(row, "⏳  " + Verb(row.Action) + "…", failed: false, current: true);
+                switch (p.State)
+                {
+                    case RowState.Started when !finished.Contains(row):
+                        active.Add(row);
+                        MarkRow(row, "⏳  " + Verb(row.Action) + "…", failed: false, current: true);
+                        break;
+                    case RowState.Done or RowState.Failed:
+                        finished.Add(row);
+                        finishedPaths.Add(row.RelativePath);
+                        active.Remove(row);
+                        inFlightBytes.Remove(row.RelativePath);
+                        MarkRow(row, p.State == RowState.Failed ? "✕  Failed" : "✓  Done", p.State == RowState.Failed);
+                        break;
+                }
             }
-            _progressPanel.CurrentFileBytes = 0;
+            string label = active.Count switch
+            {
+                0 => "",
+                1 => $"{Verb(active[0].Action)}  {active[0].RelativePath}",
+                _ => $"{Verb(active[0].Action)}  {active[0].RelativePath}   (+{active.Count - 1} more at the same time)",
+            };
+            _progressPanel.CurrentFileBytes = inFlightBytes.Values.Sum();
             _progressPanel.ShowProgress(p, label);
             _progress.Value = p.Total == 0 ? 1000 : Math.Min(1000, 1000 * p.Done / p.Total);
             _status.Text = p.Done < p.Total ? $"Syncing… {p.Total - p.Done} file(s) left" : "Finishing…";
         });
-        var bytesNow = new Progress<long>(b => _progressPanel.CurrentFileBytes = b);
+        var bytesNow = new Progress<(string Path, long Bytes)>(b =>
+        {
+            if (finishedPaths.Contains(b.Path)) return;   // a late report for a file that's already done
+            inFlightBytes[b.Path] = b.Bytes;
+            _progressPanel.CurrentFileBytes = inFlightBytes.Values.Sum();
+        });
 
         var rows = _result.Rows;
         var token = _cts.Token;
@@ -719,10 +875,24 @@ internal sealed class MainForm : Form
         {
             var remote = await RemoteAsync(token);
             if (remote is GoogleDriveRemote g) g.TransferProgress = bytesNow;
-            var runner = new SyncRunner(_settings.LocalFolder, remote,
-                SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName, MyEmail)
-            { KeepVersionsDays = _settings.KeepVersionsDays };
-            report = await Task.Run(() => runner.RunAsync(rows, message, progress, token));
+
+            // Only one person syncs a team copy at a time; everyone else sees who it is.
+            _progressPanel.SetPhase("Checking that nobody else is syncing right now…");
+            var p = PresenceFor(remote);
+            try { busyWith = await Task.Run(() => p.TryStartAsync(pending.Count, token)); }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // Can't leave the "syncing" note (e.g. view-only access): sync anyway, each file is still re-checked.
+                busyWith = [];
+            }
+            if (busyWith.Count == 0)
+            {
+                presence = p;
+                var runner = new SyncRunner(_settings.LocalFolder, remote,
+                    SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName, MyEmail)
+                { KeepVersionsDays = _settings.KeepVersionsDays };
+                report = await Task.Run(() => runner.RunAsync(rows, message, progress, token));
+            }
         }
         catch (OperationCanceledException) { _status.Text = "Sync stopped."; }
         catch (Exception e)
@@ -731,11 +901,26 @@ internal sealed class MainForm : Form
         }
         finally
         {
+            if (presence is not null) await presence.StopAsync();
             _progressPanel.Finish();
             _cts.Dispose();
             _cts = null;
             _syncBtn.Text = "⇄  Sync";
             SetBusy(false);
+        }
+
+        if (busyWith is { Count: > 0 })
+        {
+            _others = busyWith;
+            ShowOthers();
+            _status.Text = "Not synced: " + busyWith[0].Describe() + " right now.";
+            MessageBox.Show(this,
+                $"{busyWith[0].Describe()} right now.\n\n" +
+                "To keep the team copy safe, only one person syncs at a time. When they finish " +
+                "(the message next to the Sync button changes), press Compare to get their changes, then Sync.\n\n" +
+                "If their CADSync crashed or lost internet, this clears by itself about two minutes later.",
+                "Someone else is syncing", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
         }
 
         var took = ProgressPanel.Clock(_progressPanel.Elapsed);

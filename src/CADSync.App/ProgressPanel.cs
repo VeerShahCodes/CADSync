@@ -140,9 +140,11 @@ internal sealed class ProgressPanel : Panel
         _counts.ForeColor = _failed > 0 ? Color.FromArgb(176, 60, 0) : Color.Black;
 
         long bytes = Math.Min(_bytesTotal, _bytesDone + CurrentFileBytes);
-        double fraction = _bytesTotal > 0
-            ? (double)bytes / _bytesTotal
-            : _total == 0 ? 1 : (double)_done / _total;
+        // Each file costs some time however small it is, so with many files the estimate
+        // counts files as well as bytes (bytes alone said "6 hours" for an hour-long first sync).
+        double byFiles = _total == 0 ? 1 : (double)_done / _total;
+        double byBytes = _bytesTotal > 0 ? (double)bytes / _bytesTotal : byFiles;
+        double fraction = _total > 10 ? (byFiles + byBytes) / 2 : byBytes;
         _bar.Value = Math.Clamp((int)(fraction * 1000), 0, 1000);
 
         var parts = new List<string>();

@@ -9,7 +9,7 @@
     <RootNamespace>CADSync.App</RootNamespace>
     <AssemblyName>CADSync</AssemblyName>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>2.1.1</Version>
+    <Version>2.2.0</Version>
     <Product>CADSync</Product>
     <Description>Two-way sync between your CAD folder and the team's Google Drive folder</Description>
     <Company>FRC Team 589 Falkon Robotics</Company>

@@ -41,10 +41,23 @@ public interface IRemoteStore
     /// <summary>Save an old version (from a HistoryFile.PreviousRef) to a local file.</summary>
     Task DownloadPreviousAsync(string previousRef, string destPath, CancellationToken ct);
 
-    /// <summary>The team roster (.cadsync	eam.json), or null if no team was set up.</summary>
+    /// <summary>How many files may be sent/received at the same time (1 = one after another).</summary>
+    int MaxParallelTransfers => 1;
+
+    /// <summary>The team roster (.cadsync\team.json), or null if no team was set up.</summary>
     Task<string?> ReadTeamFileAsync(CancellationToken ct);
 
     Task WriteTeamFileAsync(string json, CancellationToken ct);
+
+    // --- "who is syncing right now" notes (.cadsync\active\), see SyncPresence -----------
+
+    /// <summary>Every note in .cadsync\active\ with Handle and WrittenUtc (the team copy's clock) filled in.</summary>
+    Task<List<ActiveSync>> ListActiveSyncsAsync(CancellationToken ct);
+
+    /// <summary>Create a note (handle null) or replace one. Returns it with Handle and WrittenUtc filled in.</summary>
+    Task<ActiveSync> SaveActiveSyncAsync(string? handle, ActiveSync note, CancellationToken ct);
+
+    Task RemoveActiveSyncAsync(string handle, CancellationToken ct);
 
     /// <summary>Called once before a sync starts.</summary>
     void BeginRun();

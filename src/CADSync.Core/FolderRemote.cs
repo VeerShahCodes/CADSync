@@ -93,6 +93,42 @@ public sealed class FolderRemote : IRemoteStore
         return Task.CompletedTask;
     }
 
+    private string ActiveDir => Path.Combine(Root, ExcludeFilter.MetaFolder, "active");
+
+    public Task<List<ActiveSync>> ListActiveSyncsAsync(CancellationToken ct)
+    {
+        var list = new List<ActiveSync>();
+        if (Directory.Exists(ActiveDir))
+        {
+            foreach (var f in Directory.EnumerateFiles(ActiveDir, "*.json"))
+            {
+                try
+                {
+                    if (ActiveSync.TryParse(File.ReadAllText(f)) is { } a)
+                        list.Add(a with { Handle = f, WrittenUtc = File.GetLastWriteTimeUtc(f) });
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        return Task.FromResult(list);
+    }
+
+    public Task<ActiveSync> SaveActiveSyncAsync(string? handle, ActiveSync note, CancellationToken ct)
+    {
+        FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
+        Directory.CreateDirectory(ActiveDir);
+        var path = handle ?? Path.Combine(ActiveDir, note.Id + ".json");
+        FileOps.WriteAllTextAtomic(path, note.Serialize());
+        return Task.FromResult(note with { Handle = path, WrittenUtc = File.GetLastWriteTimeUtc(path) });
+    }
+
+    public Task RemoveActiveSyncAsync(string handle, CancellationToken ct)
+    {
+        if (File.Exists(handle)) File.Delete(handle);
+        return Task.CompletedTask;
+    }
+
     public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
         FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
