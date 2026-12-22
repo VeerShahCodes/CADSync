@@ -49,6 +49,9 @@ public interface IRemoteStore
 
     Task WriteTeamFileAsync(string json, CancellationToken ct);
 
+    /// <summary>A quick "can we reach the team copy?". Throws a network/IO error if not.</summary>
+    Task PingAsync(CancellationToken ct);
+
     // --- "who is syncing right now" notes (.cadsync\active\), see SyncPresence -----------
 
     /// <summary>Every note in .cadsync\active\ with Handle and WrittenUtc (the team copy's clock) filled in.</summary>

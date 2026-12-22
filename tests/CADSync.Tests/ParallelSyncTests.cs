@@ -150,9 +150,9 @@ public class ParallelSyncTests
         p.WriteLocal("part.ipt", "v1");
         p.Fake!.FailAfterUpload["part.ipt"] = new Queue<Exception>([new HttpRequestException("reply lost")]);
         var report = Run(p, p.Compare());
-        // The retry notices the file is already there and stops instead of uploading again.
-        var failure = Assert.Single(report.Failed);
-        Assert.Contains("Compare again", failure.Error);
+        // The retry notices the file is already there: done, without uploading again.
+        Assert.Empty(report.Failed);
+        Assert.Single(report.Done);
         Assert.Equal(1, p.Fake.Uploads);
         // Comparing again shows both copies are the same.
         Assert.Empty(p.Compare().Pending);

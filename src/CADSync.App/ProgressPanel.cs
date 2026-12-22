@@ -26,12 +26,13 @@ internal sealed class ProgressPanel : Panel
     private long _bytesDone, _bytesTotal;
     private string _currentLabel = "";
     private string _phase = "";
+    private string? _paused;   // why the sync is paused, or null
 
     public ProgressPanel()
     {
         Dock = DockStyle.Top;
         Visible = false;
-        BackColor = Color.FromArgb(243, 247, 254);
+        BackColor = Normal;
         Padding = new Padding(16, 10, 16, 10);
 
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Margin = new Padding(0) };
@@ -74,6 +75,20 @@ internal sealed class ProgressPanel : Panel
         Render();
     }
 
+    /// <summary>Show that the sync is waiting (null = it goes on). The clock stops meanwhile.</summary>
+    public void SetPaused(string? title, string explanation = "")
+    {
+        if (!_syncing || !Visible) return;
+        _paused = title is null ? null : explanation;
+        _title.Text = title is null ? "⇄  Syncing…" : "⏸  " + title;
+        BackColor = title is null ? Normal : Color.FromArgb(255, 246, 219);
+        Taskbar.SetBarPaused(_bar, title is not null);
+        if (title is null) _clock.Start(); else _clock.Stop();
+        Render();
+    }
+
+    private static readonly Color Normal = Color.FromArgb(243, 247, 254);
+
     public void StartSync(int files, long bytes)
     {
         _syncing = true;
@@ -81,7 +96,7 @@ internal sealed class ProgressPanel : Panel
         _total = files;
         _bytesDone = 0;
         _bytesTotal = bytes;
-        _currentLabel = "";
+        _currentLabel = _phase = "";
         _title.Text = "⇄  Syncing…";
         _bar.Style = ProgressBarStyle.Continuous;
         _bar.Value = 0;
@@ -107,6 +122,9 @@ internal sealed class ProgressPanel : Panel
     private void Begin()
     {
         CurrentFileBytes = 0;
+        _paused = null;
+        BackColor = Normal;
+        Taskbar.SetBarPaused(_bar, false);
         _clock.Restart();
         Visible = true;
         FitHeight();
@@ -147,6 +165,13 @@ internal sealed class ProgressPanel : Panel
         double fraction = _total > 10 ? (byFiles + byBytes) / 2 : byBytes;
         _bar.Value = Math.Clamp((int)(fraction * 1000), 0, 1000);
 
+        if (_paused is not null)
+        {
+            _detail.Text = _paused;
+            _current.Text = "Files already done stay done. Press Stop to leave the rest for later.";
+            return;
+        }
+
         var parts = new List<string>();
         if (_bytesTotal > 0) parts.Add($"{Fmt.Size(bytes)} of {Fmt.Size(_bytesTotal)}");
         parts.Add($"⏱ {Clock(elapsed)} elapsed");
@@ -160,7 +185,7 @@ internal sealed class ProgressPanel : Panel
         if (_bytesTotal > 0 && elapsed.TotalSeconds >= 2 && bytes > 0)
             parts.Add($"{Fmt.Size((long)(bytes / elapsed.TotalSeconds))}/s");
         _detail.Text = string.Join("   ·   ", parts);
-        _current.Text = _currentLabel.Length > 0 ? "Now: " + _currentLabel : "";
+        _current.Text = _currentLabel.Length > 0 ? "Now: " + _currentLabel : _phase;
     }
 
     protected override void Dispose(bool disposing)

@@ -84,14 +84,29 @@ public sealed class SyncPresence(IRemoteStore remote, string user, string? email
     private CancellationTokenSource? _beatCts;
     private Task? _beatTask;
     private volatile int _done, _total;
+    private readonly SemaphoreSlim _confirmLock = new(1, 1);
+    private DateTime _confirmedAt;   // our note was certainly fresh on the team copy at this time
+
+    /// <summary>
+    /// If our note couldn't be refreshed for this long (no internet, laptop asleep), teammates may
+    /// soon think we're gone and start syncing. Must be well below <see cref="StaleAfter"/>.
+    /// </summary>
+    public TimeSpan ReconfirmAfter { get; set; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>We've been out of touch: call <see cref="ReconfirmAsync"/> before changing anything.</summary>
+    public bool NeedsReconfirm
+    {
+        get { lock (_gate) return _me is not null && Clock() - _confirmedAt > ReconfirmAfter; }
+    }
+
+    private void Confirmed(DateTime at) { lock (_gate) _confirmedAt = at; }
 
     public bool IsSyncing => _me is not null;
 
     /// <summary>Other people (or PCs) syncing this team copy right now, longest-running first.</summary>
     public async Task<List<ActiveSync>> OthersAsync(CancellationToken ct)
     {
-        var all = await remote.ListActiveSyncsAsync(ct);
-        return all.Where(a => !IsMine(a) && !IsMyLeftover(a) && IsAlive(a)).OrderBy(a => a.StartedUtc).ToList();
+        return Others(await remote.ListActiveSyncsAsync(ct));
     }
 
     /// <summary>
@@ -123,6 +138,7 @@ public sealed class SyncPresence(IRemoteStore remote, string user, string? email
             StartedUtc = now, HeartbeatUtc = now, Beat = 1, Total = total,
         };
         var saved = await remote.SaveActiveSyncAsync(reuse, me, ct);
+        Confirmed(now);
         _me = saved;
 
         // Did someone else press Sync at the same moment? The note the team copy got first wins
@@ -170,17 +186,67 @@ public sealed class SyncPresence(IRemoteStore remote, string user, string? email
         {
             try { await Task.Delay(HeartbeatEvery, ct); }
             catch (OperationCanceledException) { return; }
-            var me = _me;
-            if (me is null) return;
-            me = me with { Beat = me.Beat + 1, HeartbeatUtc = Clock(), Done = _done, Total = _total };
+            if (_me is null) return;
             try
             {
-                await remote.SaveActiveSyncAsync(me.Handle, me, ct);
-                if (_me is not null) _me = me;
+                if (NeedsReconfirm) { await ReconfirmAsync(ct); continue; }
+                await _confirmLock.WaitAsync(ct);
+                try { await BeatAsync(ct); }
+                finally { _confirmLock.Release(); }
             }
             catch (Exception) { /* offline for a moment: try again next beat */ }
         }
     }
+
+    /// <summary>Refresh our note (or write it again if it's gone).</summary>
+    private async Task BeatAsync(CancellationToken ct, bool noteIsGone = false)
+    {
+        var me = _me;
+        if (me is null) return;
+        var now = Clock();   // before sending: teammates start counting no earlier than this
+        me = me with { Beat = me.Beat + 1, HeartbeatUtc = now, Done = _done, Total = _total };
+        var saved = await remote.SaveActiveSyncAsync(noteIsGone ? null : me.Handle, me, ct);
+        if (_me is null) return;
+        _me = saved;
+        Confirmed(now);
+    }
+
+    /// <summary>
+    /// After being out of touch: did someone else start syncing meanwhile? Returns them (wait, then
+    /// ask again), or an empty list if the team copy is still ours and the sync can go on.
+    /// </summary>
+    public async Task<List<ActiveSync>> ReconfirmAsync(CancellationToken ct)
+    {
+        await _confirmLock.WaitAsync(ct);
+        try
+        {
+            if (!NeedsReconfirm) return [];
+            var all = await remote.ListActiveSyncsAsync(ct);
+            var others = Others(all);
+            if (others.Count > 0) return others;
+
+            await BeatAsync(ct, noteIsGone: _me is { } me && all.All(a => a.Id != me.Id));
+            // Someone may have started in the same moment; look again like at the start of a sync.
+            foreach (var wait in SettleChecks.DefaultIfEmpty(TimeSpan.Zero))
+            {
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+                others = Others(await remote.ListActiveSyncsAsync(ct));
+                if (others.Count == 0) continue;
+                Confirmed(DateTime.MinValue);   // not ours after all
+                return others;
+            }
+            return [];
+        }
+        catch
+        {
+            Confirmed(DateTime.MinValue);   // couldn't finish checking
+            throw;
+        }
+        finally { _confirmLock.Release(); }
+    }
+
+    private List<ActiveSync> Others(List<ActiveSync> all) =>
+        all.Where(a => !IsMine(a) && !IsMyLeftover(a) && IsAlive(a)).OrderBy(a => a.StartedUtc).ToList();
 
     /// <summary>Sync finished (or stopped): remove the note so others can sync.</summary>
     public async Task StopAsync()
@@ -207,13 +273,16 @@ public sealed class SyncPresence(IRemoteStore remote, string user, string? email
 
     private bool IsMine(ActiveSync a) => _me is not null && a.Id == _me.Id;
 
-    /// <summary>A note from this same person on this same PC whose CADSync isn't running any more.</summary>
+    /// <summary>
+    /// An old note from this same person on this same PC: its CADSync isn't running any more, or it's
+    /// from an earlier sync of this very CADSync that couldn't be removed (no internet).
+    /// </summary>
     private bool IsMyLeftover(ActiveSync a) =>
         !IsMine(a)
         && string.Equals(a.Machine, machine, StringComparison.OrdinalIgnoreCase)
         && string.Equals(a.User, user, StringComparison.Ordinal)
         && string.Equals(a.Email ?? "", _email ?? "", StringComparison.OrdinalIgnoreCase)
-        && (a.Finished || a.ProcessId == 0 || (a.ProcessId != ProcessId && !ProcessRunning(a.ProcessId)));
+        && (a.Finished || a.ProcessId == 0 || a.ProcessId == ProcessId || !ProcessRunning(a.ProcessId));
 
     private bool IsAlive(ActiveSync a)
     {

@@ -43,8 +43,13 @@ public sealed class FolderRemote : IRemoteStore
     public Task<FileStamp?> StatAsync(string rel, CancellationToken ct)
     {
         var f = new FileInfo(Abs(rel));
+        if (!f.Exists) PingAsync(ct);   // "the whole folder is gone" isn't the same as "this file was deleted"
         return Task.FromResult(f.Exists ? FileStamp.Of(f) : null);
     }
+
+    public Task PingAsync(CancellationToken ct) => Directory.Exists(Root)
+        ? Task.CompletedTask
+        : throw new DirectoryNotFoundException($"The team folder isn't available: {Root}");
 
     public Task DownloadAsync(string rel, string destPath, CancellationToken ct)
     {
@@ -54,6 +59,7 @@ public sealed class FolderRemote : IRemoteStore
 
     public Task<UploadResult> UploadAsync(string localPath, string rel, CancellationToken ct)
     {
+        PingAsync(ct);   // never create a new, empty team folder while the real one is away
         var dest = Abs(rel);
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         var tmp = FileOps.TempPathNextTo(dest);
@@ -88,6 +94,7 @@ public sealed class FolderRemote : IRemoteStore
 
     public Task WriteTeamFileAsync(string json, CancellationToken ct)
     {
+        PingAsync(ct);   // never create a new, empty team folder while the real one is away
         FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
         FileOps.WriteAllTextAtomic(TeamPath, json);
         return Task.CompletedTask;
@@ -97,6 +104,7 @@ public sealed class FolderRemote : IRemoteStore
 
     public Task<List<ActiveSync>> ListActiveSyncsAsync(CancellationToken ct)
     {
+        PingAsync(ct);   // never create a new, empty team folder while the real one is away
         var list = new List<ActiveSync>();
         if (Directory.Exists(ActiveDir))
         {
@@ -116,6 +124,7 @@ public sealed class FolderRemote : IRemoteStore
 
     public Task<ActiveSync> SaveActiveSyncAsync(string? handle, ActiveSync note, CancellationToken ct)
     {
+        PingAsync(ct);   // never create a new, empty team folder while the real one is away
         FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
         Directory.CreateDirectory(ActiveDir);
         var path = handle ?? Path.Combine(ActiveDir, note.Id + ".json");
@@ -131,6 +140,7 @@ public sealed class FolderRemote : IRemoteStore
 
     public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
+        PingAsync(ct);   // never create a new, empty team folder while the real one is away
         FileOps.EnsureHiddenFolder(Path.Combine(Root, ExcludeFilter.MetaFolder));
         FileOps.WriteAllTextAtomic(Path.Combine(HistoryDir, HistoryLog.FileName(entry)), HistoryLog.Serialize(entry));
         return Task.CompletedTask;
@@ -150,7 +160,7 @@ public sealed class FolderRemote : IRemoteStore
                 catch (IOException) { }
             }
         }
-        return Task.FromResult(list.OrderByDescending(e => e.TimeUtc).ToList());
+        return Task.FromResult(HistoryLog.Newest(list));
     }
 
     /// <summary>Full path of a kept old version, or null if it was cleaned up.</summary>

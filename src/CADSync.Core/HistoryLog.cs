@@ -28,6 +28,10 @@ public static class HistoryLog
         return $"{e.TimeUtc:yyyyMMdd-HHmmss-fff}_{safeUser}_{Guid.NewGuid().ToString("N")[..6]}.json";
     }
 
+    /// <summary>Newest first. An entry that was sent twice (its reply got lost) is shown once.</summary>
+    public static List<HistoryEntry> Newest(IEnumerable<HistoryEntry> entries) =>
+        entries.DistinctBy(e => (e.TimeUtc, e.User, e.Machine)).OrderByDescending(e => e.TimeUtc).ToList();
+
     public static string Serialize(HistoryEntry e) => JsonSerializer.Serialize(e, Json);
 
     public static HistoryEntry? TryParse(string json)

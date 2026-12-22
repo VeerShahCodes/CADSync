@@ -219,6 +219,14 @@ public sealed class GoogleDriveRemote : IRemoteStore
         return hit is null ? null : new FileStamp(hit.Size ?? 0, hit.ModifiedTimeDateTimeOffset?.UtcDateTime ?? DateTime.MinValue);
     }
 
+    public async Task PingAsync(CancellationToken ct)
+    {
+        var g = _svc.Files.Get(_rootId);
+        g.SupportsAllDrives = true;
+        g.Fields = "id";
+        await g.ExecuteAsync(ct);
+    }
+
     public async Task DownloadAsync(string rel, string destPath, CancellationToken ct)
     {
         if (!_files.TryGetValue(rel, out var item)) throw new FileNotFoundException($"{rel} is not on Google Drive.");
@@ -455,7 +463,7 @@ public sealed class GoogleDriveRemote : IRemoteStore
                 }
                 if (HistoryLog.TryParse(json) is { } e) entries.Add(e);
             });
-        return entries.OrderByDescending(e => e.TimeUtc).ToList();
+        return HistoryLog.Newest(entries);
     }
 
     // ------------------------------------------------------------------ team

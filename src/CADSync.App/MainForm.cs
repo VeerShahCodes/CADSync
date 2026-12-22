@@ -33,6 +33,7 @@ internal sealed class MainForm : Form
     private readonly Label _summary = new() { AutoSize = true, Margin = new Padding(16, 14, 0, 0), Font = new Font("Segoe UI", 10.5f) };
     private readonly CheckBox _showSame = new() { Text = "Show unchanged files", AutoSize = true, Dock = DockStyle.Right, Padding = new Padding(0, 2, 10, 0) };
     private readonly DataGridView _grid = new();
+    private readonly TabControl _tabs = new() { Dock = DockStyle.Fill, Padding = new Point(16, 6) };
     private readonly ProgressPanel _progressPanel = new();
     private readonly Dictionary<CompareRow, DataGridViewRow> _gridRows = [];
     private readonly ContextMenuStrip _rowMenu = new();
@@ -55,6 +56,13 @@ internal sealed class MainForm : Form
     private List<ActiveSync> _others = [];
     private bool _checkingOthers;
     private string _finishedWho = "";
+    private bool _wantedToSync;     // Sync was refused because of them: flash the taskbar when they finish
+
+    private bool _syncRunning, _closeWhenDone;
+    private readonly TextBox _search = new() { PlaceholderText = "Search files  (Ctrl+F)", Dock = DockStyle.Left };
+    private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 200 };
+    private readonly Label _shown = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray, Padding = new Padding(10, 0, 0, 0) };
+    private readonly ToolStripStatusLabel _problems = new() { IsLink = true, Visible = false, LinkColor = Color.FromArgb(176, 60, 0) };
     private Team? _team;   // .cadsync\team.json on the team copy, null = no team (everyone can do everything)
 
     /// <summary>Who you are on the team: the Google account you sync with (teams need Google Drive).</summary>
@@ -76,6 +84,9 @@ internal sealed class MainForm : Form
         var screen = Screen.PrimaryScreen?.WorkingArea.Size ?? new Size(1600, 900);
         Size = new Size(Math.Min(1500, screen.Width * 9 / 10), Math.Min(860, screen.Height * 9 / 10));
         MinimumSize = new Size(900, 500);
+        if (_settings.WindowWidth > 0)
+            Size = new Size(Math.Min(_settings.WindowWidth, screen.Width), Math.Min(_settings.WindowHeight, screen.Height));
+        if (_settings.WindowMaximized) WindowState = FormWindowState.Maximized;
         StartPosition = FormStartPosition.CenterScreen;
         using (var ico = typeof(MainForm).Assembly.GetManifestResourceStream("CADSync.ico"))
             Icon = ico is null ? SystemIcons.Application : new Icon(ico);
@@ -92,7 +103,18 @@ internal sealed class MainForm : Form
     /// <summary>Closing while a sync runs: ask first, then stop it and tell teammates we're done.</summary>
     private void OnClosing(object? sender, FormClosingEventArgs e)
     {
-        if (_cts is null || _presence is not { IsSyncing: true } presence) return;
+        var size = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
+        (_settings.WindowWidth, _settings.WindowHeight) = (size.Width, size.Height);
+        _settings.WindowMaximized = WindowState == FormWindowState.Maximized;
+        SaveSettings();
+
+        if (!_syncRunning || _cts is null || _closeWhenDone) return;   // (closing again while stopping: just close)
+        if (e.CloseReason == CloseReason.WindowsShutDown)
+        {
+            _cts.Cancel();
+            if (_presence is { } p) try { Task.Run(p.StopAsync).Wait(TimeSpan.FromSeconds(3)); } catch { }
+            return;
+        }
         if (MessageBox.Show(this,
                 "A sync is still running. Stop it and close CADSync?\n\n" +
                 "Files already synced stay synced. The rest are synced next time.",
@@ -101,8 +123,12 @@ internal sealed class MainForm : Form
             e.Cancel = true;
             return;
         }
+        if (!_syncRunning || _cts is null) return;   // it finished while we asked
+        // Let it stop properly (remember what was synced, write History), then close.
+        e.Cancel = true;
+        _closeWhenDone = true;
+        _status.Text = "Stopping the sync, then closing…";
         _cts.Cancel();
-        try { Task.Run(presence.StopAsync).Wait(TimeSpan.FromSeconds(5)); } catch { }
     }
 
     // ------------------------------------------------------------------ who else is syncing
@@ -141,6 +167,7 @@ internal sealed class MainForm : Form
         if (_others.Count > 0)
         {
             var first = _others[0];
+            _othersLabel.Cursor = Cursors.Default;
             _othersLabel.Text = "🔄  " + first.Describe() + (_others.Count > 1 ? $"  (+{_others.Count - 1} more)" : "");
             _othersLabel.ForeColor = Color.FromArgb(138, 74, 0);
             _othersLabel.BackColor = Color.FromArgb(255, 241, 196);
@@ -153,7 +180,10 @@ internal sealed class MainForm : Form
         else if (justFinished is { Count: > 0 })
         {
             _finishedWho = justFinished[0].Who;
-            _othersLabel.Text = $"✓  {_finishedWho} finished syncing. Press Compare to get their changes.";
+            _othersLabel.Text = $"✓  {_finishedWho} finished syncing. Click here to compare again and get their changes.";
+            _othersLabel.Cursor = Cursors.Hand;
+            if (_wantedToSync) Taskbar.Flash(this);
+            _wantedToSync = false;
             _othersLabel.ForeColor = Accent;
             _othersLabel.BackColor = Color.FromArgb(226, 238, 253);
             _othersLabel.Visible = true;
@@ -219,7 +249,19 @@ internal sealed class MainForm : Form
         barRight.Controls.AddRange([settingsBtn, helpBtn]);
         helpBtn.Click += (_, _) => ShowHelp();
         KeyPreview = true;
-        KeyDown += (_, e) => { if (e.KeyCode == Keys.F1) { e.Handled = true; ShowHelp(); } };
+        KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode == Keys.F1) { e.Handled = true; ShowHelp(); }
+            else if (e.KeyCode == Keys.F5) { e.Handled = true; await CompareAsync(); }
+            else if (e is { Control: true, KeyCode: Keys.F }) { e.Handled = e.SuppressKeyPress = true; _tabs.SelectedIndex = 0; _search.Focus(); _search.SelectAll(); }
+            else if (e.KeyCode == Keys.Escape && _search.Focused) { e.Handled = e.SuppressKeyPress = true; _search.Clear(); }
+        };
+        _tips.SetToolTip(_compareBtn, "See what changed on this PC and on the team copy (F5). Nothing is copied yet.");
+        _tips.SetToolTip(_syncBtn, "Do everything shown in the Action column");
+        _othersLabel.Click += async (_, _) => { if (_othersLabel.ForeColor == Accent) await CompareAsync(); };
+        _search.TextChanged += (_, _) => { _searchTimer.Stop(); _searchTimer.Start(); };
+        _searchTimer.Tick += (_, _) => { _searchTimer.Stop(); if (!_busy) FillGrid(); };
+        _problems.Click += (_, _) => ShowProblems();
         _compareBtn.Click += async (_, _) => await CompareAsync();
         _syncBtn.Click += async (_, _) => await SyncOrStopAsync();
         _showSame.CheckedChanged += (_, _) => FillGrid();
@@ -230,6 +272,12 @@ internal sealed class MainForm : Form
         var filesPage = new TabPage("Files");
         filesPage.Controls.Add(_grid);
         filesPage.Controls.Add(_hint);
+        var filterBar = new Panel { Dock = DockStyle.Top, Padding = new Padding(6, 4, 6, 2), Height = S(34) };
+        _search.Width = S(260);
+        filterBar.Controls.Add(_shown);
+        filterBar.Controls.Add(_search);
+        filterBar.Controls.Add(_showSame);
+        filesPage.Controls.Add(filterBar);
         filesPage.Controls.Add(_progressPanel);
         var footer = new Panel { Dock = DockStyle.Bottom, Height = Font.Height + 12 };
         footer.Controls.Add(new Label
@@ -237,7 +285,6 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill, ForeColor = Color.DimGray, Padding = new Padding(6, 4, 0, 0), AutoEllipsis = true,
             Text = "Click the Action of a file (or right-click several) to change what happens to it. Double-click opens the file's folder.",
         });
-        footer.Controls.Add(_showSame);
         filesPage.Controls.Add(footer);
 
         // History tab
@@ -249,7 +296,7 @@ internal sealed class MainForm : Form
         _teamPanel = new TeamPanel(_settings, RemoteAsync, team => { _team = team; ApplyTeam(); });
         teamPage.Controls.Add(_teamPanel);
 
-        var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(16, 6) };
+        var tabs = _tabs;
         tabs.TabPages.Add(filesPage);
         tabs.TabPages.Add(historyPage);
         tabs.TabPages.Add(teamPage);
@@ -263,6 +310,7 @@ internal sealed class MainForm : Form
         // WinForms then drops the label completely (the "Synced N files" message never showed).
         var statusStrip = new StatusStrip { SizingGrip = false };
         statusStrip.Items.Add(_status);
+        statusStrip.Items.Add(_problems);
         statusStrip.Items.Add(_progress);
 
         Controls.Add(tabs);
@@ -526,6 +574,7 @@ internal sealed class MainForm : Form
         if (dlg.ShowDialog(this) == DialogResult.OK)
         {
             SaveSettings();
+            _presence = null;   // your name may have changed
             if (FoldersReady(quiet: true)) _ = CompareAsync();
         }
     }
@@ -546,6 +595,8 @@ internal sealed class MainForm : Form
         var filter = _settings.Filter();
         var token = _cts.Token;
         _progressPanel.StartCompare(_settings.UsesGoogle ? "Connecting to Google Drive…" : "Reading both folders…");
+        Taskbar.Set(this, Taskbar.State.Busy);
+        string? hint = null;
         var phase = new Progress<string>(_progressPanel.SetPhase);
         try
         {
@@ -556,20 +607,29 @@ internal sealed class MainForm : Form
             catch (Exception e) when (e is not OperationCanceledException) { /* keep the last known team */ }
             TeamRules.Apply(ActiveTeam, MyEmail, _result.Rows);
             _status.Text = $"Compared at {DateTime.Now:HH:mm:ss} in {ProgressPanel.Clock(_progressPanel.Elapsed)}: {_result.Rows.Count} files checked.";
-            if (_result.Errors.Count > 0)
-                _status.Text += $"  ⚠ {_result.Errors.Count} problem(s): {_result.Errors[0]}";
+            // Reachable again: send History entries left over from a sync that lost the internet.
+            if (TeamRules.CanSync(ActiveTeam, MyEmail))
+                _ = Task.Run(() => new HistoryOutbox(local, remote.Identity).SendAsync(remote));
             if (!TeamRules.CanSync(ActiveTeam, MyEmail))
                 _status.Text = $"You ({MyEmail}) aren't on this folder's CADSync team, so you can't sync. Ask the team leader to add you (Team tab).";
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             _result = null;
             _status.Text = "Compare stopped.";
+            hint = "Compare was stopped. Press Compare to see what changed.";
+        }
+        catch (Exception e) when (SyncRunner.IsConnectionProblem(e))
+        {
+            _result = null;
+            _status.Text = "No connection to Google Drive.";
+            hint = NoInternet;
         }
         catch (Exception e)
         {
             _result = null;
             _remote = null;
+            hint = "Couldn't compare: " + Explain(e);
             MessageBox.Show(this, Explain(e), "Couldn't compare", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _status.Text = "Compare failed.";
         }
@@ -580,15 +640,32 @@ internal sealed class MainForm : Form
             _cts = null;
             _syncBtn.Text = "⇄  Sync";
             SetBusy(false);
+            Taskbar.Set(this, Taskbar.State.None);
         }
         FillGrid();
         ApplyTeam();
+        if (hint is not null) ShowHint(hint);
         if (_othersLabel.ForeColor == Accent) _othersLabel.Visible = false;   // "X finished": you just compared
         await RefreshOthersAsync();
     }
 
+    private const string NoInternet = "Can't reach Google Drive.\n\nCheck your internet connection, then press Compare.\nYour files on this PC are fine.";
+
+    /// <summary>Everything Compare couldn't handle (two files with the same name, unreadable files...).</summary>
+    private void ShowProblems()
+    {
+        if (_result is not { Errors.Count: > 0 } r) return;
+        MessageBox.Show(this, string.Join("\n\n", r.Errors.Take(12).Select(e => "• " + e)) +
+            (r.Errors.Count > 12 ? $"\n\n…and {r.Errors.Count - 12} more" : ""),
+            $"{r.Errors.Count} problem{(r.Errors.Count == 1 ? "" : "s")} found while comparing", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
     private void FillGrid()
     {
+        int problems = _result?.Errors.Count ?? 0;
+        _problems.Visible = problems > 0;
+        _problems.Text = $"⚠ {problems} problem{(problems == 1 ? "" : "s")} (click to see)";
+        _shown.Text = "";
         _grid.SuspendLayout();
         _grid.Rows.Clear();
         _gridRows.Clear();
@@ -599,8 +676,11 @@ internal sealed class MainForm : Form
             UpdateButtons();
             return;
         }
-        var rows = _result.Rows
-            .Where(r => _showSame.Checked || r.Change != ChangeKind.Same)
+        // Search: every word must be somewhere in the path.
+        var words = _search.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var listed = _result.Rows.Where(r => _showSame.Checked || r.Change != ChangeKind.Same).ToList();
+        var rows = listed
+            .Where(r => words.All(w => r.RelativePath.Contains(w, StringComparison.OrdinalIgnoreCase)))
             // Conflicts first, then by folder/name.
             .OrderBy(r => r.IsConflict ? 0 : 1).ThenBy(r => r.RelativePath, StringComparer.OrdinalIgnoreCase);
         var built = new List<DataGridViewRow>();
@@ -628,7 +708,11 @@ internal sealed class MainForm : Form
         _grid.ResumeLayout();
         _grid.ClearSelection();
 
-        if (_grid.Rows.Count == 0)
+        if (words.Length > 0)
+            _shown.Text = $"Showing {_grid.Rows.Count} of {listed.Count}. Sync still does all of them.";
+        if (_grid.Rows.Count == 0 && listed.Count > 0)
+            ShowHint($"No files match \"{_search.Text.Trim()}\".");
+        else if (_grid.Rows.Count == 0)
             ShowHint(_result.Rows.Count == 0 ? "Both sides are empty." : "✓  Everything is in sync. Nothing to do.");
         else
             _hint.Visible = false;
@@ -709,7 +793,7 @@ internal sealed class MainForm : Form
         _syncBtn.Enabled = _busy ? _cts is not null : canSync;
         _syncBtn.BackColor = _syncBtn.Enabled ? (_cts is not null ? Color.FromArgb(200, 60, 60) : Go) : Color.Silver;
         _compareBtn.BackColor = _compareBtn.Enabled ? Accent : Color.Silver;
-        _localBox.Enabled = !_busy;
+        _localBox.Enabled = _search.Enabled = _showSame.Enabled = !_busy;
     }
 
     private void SetBusy(bool busy, string? message = null)
@@ -820,7 +904,10 @@ internal sealed class MainForm : Form
 
         _cts = new CancellationTokenSource();
         _syncBtn.Text = "■  Stop";
+        _syncRunning = true;
         SetBusy(true, "Syncing…");
+        Taskbar.Set(this, Taskbar.State.Normal);
+        bool offline = false;
         _progress.Maximum = 1000;
         _progressPanel.StartSync(pending.Count, pending.Sum(r => r.BytesToCopy));
         // Several files are in flight at once: tick each one off in the list as it finishes.
@@ -859,6 +946,7 @@ internal sealed class MainForm : Form
             _progressPanel.CurrentFileBytes = inFlightBytes.Values.Sum();
             _progressPanel.ShowProgress(p, label);
             _progress.Value = p.Total == 0 ? 1000 : Math.Min(1000, 1000 * p.Done / p.Total);
+            Taskbar.Progress(this, _progress.Value, 1000);
             _status.Text = p.Done < p.Total ? $"Syncing… {p.Total - p.Done} file(s) left" : "Finishing…";
         });
         var bytesNow = new Progress<(string Path, long Bytes)>(b =>
@@ -866,6 +954,19 @@ internal sealed class MainForm : Form
             if (finishedPaths.Contains(b.Path)) return;   // a late report for a file that's already done
             inFlightBytes[b.Path] = b.Bytes;
             _progressPanel.CurrentFileBytes = inFlightBytes.Values.Sum();
+        });
+
+        var paused = new Progress<SyncPause?>(p =>
+        {
+            if (!_syncRunning) return;   // a late report
+            offline = p is { Offline: true };
+            if (p is null) _progressPanel.SetPaused(null);
+            else if (p.Offline)
+                _progressPanel.SetPaused("Waiting for internet…", "Can't reach the team copy. The sync goes on by itself when the connection is back.");
+            else
+                _progressPanel.SetPaused("Waiting for a teammate…", $"{p.Others[0].Describe()}. They started while you were offline. Your sync goes on when they finish.");
+            Taskbar.Set(this, p is null ? Taskbar.State.Normal : Taskbar.State.Paused);
+            _status.Text = p is null ? "Syncing…" : offline ? "Paused: no internet." : "Paused: a teammate is syncing.";
         });
 
         var rows = _result.Rows;
@@ -880,7 +981,7 @@ internal sealed class MainForm : Form
             _progressPanel.SetPhase("Checking that nobody else is syncing right now…");
             var p = PresenceFor(remote);
             try { busyWith = await Task.Run(() => p.TryStartAsync(pending.Count, token)); }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (!token.IsCancellationRequested && !SyncRunner.IsConnectionProblem(e))
             {
                 // Can't leave the "syncing" note (e.g. view-only access): sync anyway, each file is still re-checked.
                 busyWith = [];
@@ -888,13 +989,14 @@ internal sealed class MainForm : Form
             if (busyWith.Count == 0)
             {
                 presence = p;
+                _progressPanel.SetPhase("");
                 var runner = new SyncRunner(_settings.LocalFolder, remote,
                     SyncDatabase.Load(_settings.LocalFolder, remote.Identity), _settings.UserName, MyEmail)
-                { KeepVersionsDays = _settings.KeepVersionsDays };
+                { KeepVersionsDays = _settings.KeepVersionsDays, Presence = p.IsSyncing ? p : null, PauseStatus = paused };
                 report = await Task.Run(() => runner.RunAsync(rows, message, progress, token));
             }
         }
-        catch (OperationCanceledException) { _status.Text = "Sync stopped."; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { _status.Text = "Sync stopped."; }
         catch (Exception e)
         {
             MessageBox.Show(this, Explain(e), "Sync failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -906,30 +1008,43 @@ internal sealed class MainForm : Form
             _cts.Dispose();
             _cts = null;
             _syncBtn.Text = "⇄  Sync";
+            _syncRunning = false;
             SetBusy(false);
+            Taskbar.Set(this, Taskbar.State.None);
         }
+        if (_closeWhenDone) { Close(); return; }
 
         if (busyWith is { Count: > 0 })
         {
             _others = busyWith;
+            _wantedToSync = true;
             ShowOthers();
             _status.Text = "Not synced: " + busyWith[0].Describe() + " right now.";
             MessageBox.Show(this,
                 $"{busyWith[0].Describe()} right now.\n\n" +
                 "To keep the team copy safe, only one person syncs at a time. When they finish " +
-                "(the message next to the Sync button changes), press Compare to get their changes, then Sync.\n\n" +
+                "(the yellow strip under the buttons turns blue), click it to compare again, then Sync.\n\n" +
                 "If their CADSync crashed or lost internet, this clears by itself about two minutes later.",
                 "Someone else is syncing", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
         var took = ProgressPanel.Clock(_progressPanel.Elapsed);
+        Taskbar.Flash(this);   // done, in case you were doing something else
         if (report is not null) ShowReport(report, took);
-        await CompareAsync();
+        if (offline)
+        {
+            // Stopped while there was no internet: comparing can't work now.
+            _result = null;
+            FillGrid();
+            ShowHint(NoInternet);
+        }
+        else await CompareAsync();
         if (report is not null)
             _status.Text = $"✓ Synced {report.Done.Count} file(s) in {took} at {DateTime.Now:HH:mm}"
                 + (report.Failed.Count > 0 ? $"   ·   ⚠ {report.Failed.Count} failed" : "")
-                + (report.Cancelled ? "   ·   stopped early" : "") + ".";
+                + (report.Cancelled ? "   ·   stopped early" : "")
+                + (report.HistoryWaiting ? "   ·   the History entry is sent when you're back online" : "") + ".";
     }
 
     private static string Verb(SyncAction a) => a switch
@@ -1070,7 +1185,7 @@ internal sealed class MainForm : Form
             UseWaitCursor = true;
             await Task.Run(() => HistoryLog.RestorePreviousAsync(_settings.LocalFolder, remote, file, CancellationToken.None));
             _status.Text = $"Restored {file.Path}. Press Sync to send it to the team.";
-            ((TabControl)_grid.Parent!.Parent!).SelectedIndex = 0;
+            _tabs.SelectedIndex = 0;
             UseWaitCursor = false;
             await CompareAsync();
         }

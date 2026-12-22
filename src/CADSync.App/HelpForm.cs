@@ -211,7 +211,7 @@ Click **Folder…** instead of Google Drive… to sync with any folder: a networ
 **Compare → check the list → Sync.**
 
 ## 1. Compare
-Press **🔍 Compare**. CADSync reads your folder and the team folder and lists every file that's different. A blue box at the top shows what it's doing and a **timer**, so you can see it's still working.
+Press **🔍 Compare** (or F5). CADSync reads your folder and the team folder and lists every file that's different. A blue box at the top shows what it's doing and a **timer**, so you can see it's still working.
 When it's done, the line next to the buttons says how many files there are to sync, for example:
 **12 files to sync:   → 3 send   ← 8 get   ✕ 1 delete   (24 MB)**
 
@@ -222,7 +222,8 @@ Each file has an **Action** (what will happen) and a **Why** (what changed). Row
 - **Red ✕ Delete**: it was deleted on one side, so it's deleted on the other too.
 - **Yellow ⚠ Choose…**: it was changed on **both** sides. You decide (see **Conflicts**).
 **Click an Action to change it.** To change several files at once, select them (Ctrl-click or Shift-click) and right-click.
-Tick **Show unchanged files** (bottom right) to see every file, not just the different ones.
+Type in **Search files** (Ctrl+F) to find a file or folder. Searching only changes what you see: Sync still does the whole list.
+Tick **Show unchanged files** (top right of the list) to see every file, not just the different ones.
 
 ## 3. Sync
 Press **⇄ Sync**. If you're sending files, CADSync asks **"What did you change?"**. Write a short note like "Lightened intake plate". Teammates see it in History.
@@ -233,9 +234,26 @@ While it syncs, the blue box shows:
 - which file it's working on right now
 In the list, each file changes to **⏳** while it's being copied and **✓ Done** when it's finished.
 Press **■ Stop** at any time. It stops after the current file; nothing is left half-copied. Press Sync again later to finish.
+The taskbar icon shows the progress too, and flashes when it's done.
 When it's done, CADSync compares again so you can see that everything is in sync (**✓ In sync**).
 
 > Sync when you **start** working (to get everyone's changes) and when you **finish** (to share yours). The longer you wait, the more likely two people edit the same file.
+"""),
+
+        new("When a teammate is syncing", """
+# When a teammate is syncing
+**Only one person syncs a team folder at a time**, so nobody gets half of someone else's changes.
+
+## What you see
+- A **yellow strip** under the buttons: "Alex (ALEX-LAPTOP) is syncing: 40 of 120 files". You can look around and Compare, but Sync waits its turn.
+- When they finish, the strip turns **blue**. **Click it** to compare again and get their changes, then Sync.
+- If their laptop closes or loses its internet, the strip clears by itself after about two minutes.
+
+## If your internet drops while you sync
+CADSync **pauses** ("Waiting for internet…") and goes on by itself when the connection is back. Nothing is left half-copied. If a teammate started syncing meanwhile, yours waits for them to finish.
+You can also press **■ Stop** and sync the rest later.
+
+> Everyone needs CADSync **2.2 or newer** for this. Older versions don't show when they're syncing.
 """),
 
         new("What the actions mean", """
@@ -387,7 +405,7 @@ Someone changed the file while you were looking at the list. Press Compare, chec
 Your account can see the folder but can't change it. Ask for the **Content manager** or **Editor** role on the shared drive.
 
 ## "Can't reach Google Drive" / no internet
-Check your internet connection and try again. Nothing is changed if a sync can't start.
+Check your internet connection and press Compare again. If it drops in the middle of a sync, the sync pauses and goes on by itself when you're back online.
 
 ## "There are two files called … on Google Drive"
 Google Drive allows two files with the same name in one folder; Windows doesn't. Delete or rename one of them on drive.google.com.

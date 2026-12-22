@@ -20,6 +20,14 @@ public sealed class SyncReport
     public List<(CompareRow Row, string Error)> Failed { get; } = [];
     public bool Cancelled { get; set; }
     public HistoryEntry? History { get; set; }
+    /// <summary>The History entry couldn't be sent yet; it's kept on this PC and sent later.</summary>
+    public bool HistoryWaiting { get; set; }
+}
+
+/// <summary>Why a sync is paused: no connection, or (Others not empty) someone else started syncing while we were away.</summary>
+public sealed record SyncPause(IReadOnlyList<ActiveSync> Others)
+{
+    public bool Offline => Others.Count == 0;
 }
 
 /// <summary>
@@ -40,6 +48,17 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
 
     /// <summary>Waits between retries of a file that hit a temporary problem (tests make these tiny).</summary>
     public TimeSpan[] RetryDelays { get; set; } = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15)];
+
+    /// <summary>Our "I'm syncing" note, if we have one: after a break it's checked before touching anything.</summary>
+    public SyncPresence? Presence { get; set; }
+
+    /// <summary>Told when the sync pauses (no internet, or someone else is syncing) and null when it goes on.</summary>
+    public IProgress<SyncPause?>? PauseStatus { get; set; }
+
+    /// <summary>While paused, how often to check whether we can go on.</summary>
+    public TimeSpan PauseCheckEvery { get; set; } = TimeSpan.FromSeconds(4);
+
+    private readonly SemaphoreSlim _pauseLock = new(1, 1);
 
     public async Task<SyncReport> RunAsync(IReadOnlyList<CompareRow> allRows, string? message,
         IProgress<SyncProgress>? progress = null, CancellationToken ct = default)
@@ -115,7 +134,13 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
             report.History = new HistoryEntry(userName, Environment.MachineName, DateTime.UtcNow, (message ?? "").Trim(),
                 historyFiles.OrderBy(h => h.Order).Select(h => h.File).ToList(),
                 string.IsNullOrEmpty(userEmail) ? null : Team.Normalize(userEmail));
-            try { await remote.WriteHistoryAsync(report.History, CancellationToken.None); }
+            // Saved on this PC first, so it survives losing the internet right now.
+            try
+            {
+                var outbox = new HistoryOutbox(localRoot, remote.Identity);
+                outbox.Add(report.History);
+                report.HistoryWaiting = !await outbox.SendAsync(remote);
+            }
             catch (Exception) { /* history is nice-to-have; never fail a sync over it */ }
         }
         try { await remote.FinishRunAsync(KeepVersionsDays, CancellationToken.None); } catch (Exception) { }
@@ -126,22 +151,92 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
     /// <summary>
     /// Try a file again after a temporary problem (Google busy, Wi-Fi dropped for a moment).
     /// Safe: every attempt first re-checks both sides, so if an earlier attempt actually got
-    /// through, the file shows up as "changed after Compare" instead of being sent twice.
+    /// through, that's noticed and the file isn't sent twice.
     /// </summary>
     private async Task<HistoryFile?> ApplyWithRetriesAsync(CompareRow row,
         ConcurrentDictionary<CompareRow, (FileStamp, FileStamp)> newStamps, CancellationToken ct)
     {
+        bool triedToSend = false;
         for (int attempt = 0; ; attempt++)
         {
+            if (Presence is { NeedsReconfirm: true }) await WaitUntilWeCanGoOnAsync(ct);
             try
             {
-                return await ApplyAsync(row, newStamps, ct);
+                return await ApplyAsync(row, newStamps, triedToSend, ct);
             }
-            catch (Exception e) when (attempt < RetryDelays.Length && !ct.IsCancellationRequested && IsTemporary(e))
+            catch (Exception e) when (!ct.IsCancellationRequested
+                                      && (IsTemporary(e) || e is IOException or UnauthorizedAccessException))
             {
+                // No connection at all? Then don't give up on file after file: pause the whole sync
+                // until it's back. That doesn't count as a try.
+                triedToSend |= row.Action == SyncAction.Send;
+                if (!await CanReachAsync(ct))
+                {
+                    await WaitUntilWeCanGoOnAsync(ct);
+                    attempt--;
+                    continue;
+                }
+                if (attempt >= RetryDelays.Length || !IsTemporary(e)) throw;
                 var wait = RetryDelays[attempt];
                 await Task.Delay(wait + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 250 + (int)wait.TotalMilliseconds / 4)), ct);
             }
+        }
+    }
+
+    /// <summary>No answer from the team copy (as opposed to an answer that says no).</summary>
+    public static bool IsConnectionProblem(Exception e) =>
+        e is HttpRequestException or TaskCanceledException or TimeoutException
+        || e is IOException { InnerException: HttpRequestException or System.Net.Sockets.SocketException };
+
+    private async Task<bool> CanReachAsync(CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            await remote.PingAsync(limit.Token);
+            return true;
+        }
+        catch (Exception e)
+        {
+            ct.ThrowIfCancellationRequested();
+            return !(e is OperationCanceledException or HttpRequestException or IOException);   // any answer = reachable
+        }
+    }
+
+    /// <summary>
+    /// Wait until the team copy can be reached and nobody else is syncing it. Several files can end
+    /// up here at once: one checks, the others queue behind it.
+    /// </summary>
+    private async Task WaitUntilWeCanGoOnAsync(CancellationToken ct)
+    {
+        await _pauseLock.WaitAsync(ct);
+        bool told = false;
+        try
+        {
+            while (true)
+            {
+                SyncPause? pause = null;
+                if (!await CanReachAsync(ct)) pause = new SyncPause([]);
+                else if (Presence is { NeedsReconfirm: true } presence)
+                {
+                    try
+                    {
+                        var others = await presence.ReconfirmAsync(ct);
+                        if (others.Count > 0) pause = new SyncPause(others);
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested) { pause = new SyncPause([]); }
+                }
+                if (pause is null) return;
+                told = true;
+                PauseStatus?.Report(pause);
+                await Task.Delay(PauseCheckEvery, ct);
+            }
+        }
+        finally
+        {
+            if (told && !ct.IsCancellationRequested) PauseStatus?.Report(null);   // (stopped while paused: still paused)
+            _pauseLock.Release();
         }
     }
 
@@ -163,7 +258,7 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
         && g.Error?.Errors?.Any(x => x.Reason is "rateLimitExceeded" or "userRateLimitExceeded") == true;
 
     private async Task<HistoryFile?> ApplyAsync(CompareRow row,
-        ConcurrentDictionary<CompareRow, (FileStamp, FileStamp)> newStamps, CancellationToken ct)
+        ConcurrentDictionary<CompareRow, (FileStamp, FileStamp)> newStamps, bool triedToSend, CancellationToken ct)
     {
         var rel = row.RelativePath;
         var lp = Path.Combine(localRoot, rel);
@@ -171,6 +266,12 @@ public sealed class SyncRunner(string localRoot, IRemoteStore remote, SyncDataba
         // Re-check both sides right before touching anything.
         if (!LocalMatches(lp, row.Local)) throw new StaleFileException();
         var remoteNow = await remote.StatAsync(rel, ct);
+        if (triedToSend && remoteNow is not null && !remoteNow.SameAs(row.Remote) && remoteNow.SameAs(row.Local))
+        {
+            // Our upload did arrive; only the reply was lost.
+            newStamps[row] = (row.Local!, remoteNow);
+            return new HistoryFile(rel, row.Remote is null ? "added" : "updated", row.Local!.Size);
+        }
         if (remoteNow is null ? row.Remote is not null : !remoteNow.SameAs(row.Remote)) throw new StaleFileException();
 
         switch (row.Action)

@@ -61,6 +61,7 @@ public sealed class FakeDrive : IRemoteStore
         try
         {
             if (Latency > TimeSpan.Zero) await Task.Delay(Latency, ct);
+            Net();
             lock (_gate)
             {
                 if (FailBefore.TryGetValue(rel, out var q) && q.Count > 0) throw q.Dequeue();
@@ -116,8 +117,14 @@ public sealed class FakeDrive : IRemoteStore
     public Task<bool> SameContentAsync(string rel, string localPath, CancellationToken ct) =>
         Task.FromResult(_files.TryGetValue(rel, out var n) && Md5(File.ReadAllBytes(localPath)) == Md5(n.Data));
 
+    /// <summary>The internet is gone: every request fails.</summary>
+    public volatile bool Offline;
+    private void Net() { if (Offline) throw new HttpRequestException("no internet"); }
+    public Task PingAsync(CancellationToken ct) { Net(); return Task.CompletedTask; }
+
     public Task<FileStamp?> StatAsync(string rel, CancellationToken ct)
     {
+        Net();
         lock (_gate)
             return Task.FromResult(_files.TryGetValue(rel, out var n) ? new FileStamp(n.Data.Length, n.Modified) : null);
     }
@@ -168,6 +175,7 @@ public sealed class FakeDrive : IRemoteStore
 
     public Task WriteHistoryAsync(HistoryEntry entry, CancellationToken ct)
     {
+        Net();
         lock (_gate) _history.Add(entry);
         return Task.CompletedTask;
     }
@@ -206,6 +214,7 @@ public sealed class FakeDrive : IRemoteStore
 
     public async Task<List<ActiveSync>> ListActiveSyncsAsync(CancellationToken ct)
     {
+        Net();
         if (BeforeListActive is { } hook) await hook();
         lock (_gate)
             return _active
@@ -215,6 +224,7 @@ public sealed class FakeDrive : IRemoteStore
 
     public Task<ActiveSync> SaveActiveSyncAsync(string? handle, ActiveSync note, CancellationToken ct)
     {
+        Net();
         lock (_gate)
         {
             handle ??= "note" + ++_nextId;
@@ -226,6 +236,7 @@ public sealed class FakeDrive : IRemoteStore
 
     public Task RemoveActiveSyncAsync(string handle, CancellationToken ct)
     {
+        Net();
         lock (_gate)
         {
             if (ActiveDeleteForbidden) throw new UnauthorizedAccessException("no delete");

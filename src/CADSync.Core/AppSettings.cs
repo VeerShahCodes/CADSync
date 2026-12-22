@@ -28,6 +28,11 @@ public sealed class AppSettings
     public int KeepVersionsDays { get; set; } = 30;
     public bool AskForMessage { get; set; } = true;
 
+    // Window size when it was last closed (0 = not saved yet).
+    public int WindowWidth { get; set; }
+    public int WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
+
     public bool UsesGoogle => RemoteType == "google";
 
     public bool RemoteChosen => UsesGoogle
